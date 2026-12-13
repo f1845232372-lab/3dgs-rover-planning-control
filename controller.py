@@ -1,0 +1,299 @@
+"""Ground rover kinematic model, trajectory trackers (LQR / Pure Pursuit), and 3DGS CBF-QP safety filter."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Tuple
+
+import numpy as np
+from scipy.linalg import solve_discrete_are
+from scipy.optimize import minimize
+
+from gaussian_scene import ObstacleEllipses2D
+from planner import ReferenceTrajectory
+
+
+def wrap_angle(angle: float) -> float:
+    """Wrap angle in radians to [-pi, pi]."""
+    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
+
+
+@dataclass
+class RoverConfig:
+    """Physical and actuator parameters for a 2D differential-drive rover."""
+
+    radius: float = 0.22       # Circular collision footprint radius (m)
+    v_max: float = 1.25        # Max forward speed (m/s)
+    v_min: float = -0.35       # Max reverse speed (m/s)
+    omega_max: float = 2.2     # Max angular velocity (rad/s)
+    actuator_tau: float = 0.05 # First-order actuator lag time constant (s)
+
+
+class DiffDriveRover:
+    """Simulated 2D differential-drive ground rover with actuator lag and limits."""
+
+    def __init__(self, init_state: np.ndarray, cfg: RoverConfig) -> None:
+        self.state = np.asarray(init_state, dtype=np.float64).copy()  # [x, y, theta]
+        self.cfg = cfg
+        self.v_act = 0.0
+        self.omega_act = 0.0
+
+    def step(self, v_cmd: float, omega_cmd: float, dt: float) -> np.ndarray:
+        """Advance rover state by `dt` seconds under clipped velocity commands."""
+        v_target = float(np.clip(v_cmd, self.cfg.v_min, self.cfg.v_max))
+        w_target = float(np.clip(omega_cmd, -self.cfg.omega_max, self.cfg.omega_max))
+
+        alpha = dt / (self.cfg.actuator_tau + dt) if self.cfg.actuator_tau > 0.0 else 1.0
+        self.v_act += alpha * (v_target - self.v_act)
+        self.omega_act += alpha * (w_target - self.omega_act)
+
+        x, y, th = self.state
+        # Midpoint integration for better accuracy on curved paths
+        th_mid = th + 0.5 * self.omega_act * dt
+        x_next = x + self.v_act * np.cos(th_mid) * dt
+        y_next = y + self.v_act * np.sin(th_mid) * dt
+        th_next = wrap_angle(th + self.omega_act * dt)
+
+        self.state = np.array([x_next, y_next, th_next], dtype=np.float64)
+        return self.state.copy()
+
+
+class LQRTracker:
+    """Body-frame linearized discrete LQR trajectory tracker with feedforward."""
+
+    def __init__(
+        self,
+        dt: float,
+        q_diag: Tuple[float, float, float] = (14.0, 26.0, 8.0),
+        r_diag: Tuple[float, float] = (1.0, 0.8),
+    ) -> None:
+        self.dt = dt
+        self.Q = np.diag(q_diag)
+        self.R = np.diag(r_diag)
+
+    def compute_control(
+        self,
+        state: np.ndarray,
+        ref_x: float,
+        ref_y: float,
+        ref_theta: float,
+        ref_v: float,
+        ref_omega: float,
+    ) -> Tuple[float, float]:
+        """Compute nominal (v, omega) tracking control from current state and reference."""
+        x, y, th = state
+        dx = ref_x - x
+        dy = ref_y - y
+
+        # Error expressed in robot body frame
+        c, s = np.cos(th), np.sin(th)
+        e_x = c * dx + s * dy
+        e_y = -s * dx + c * dy
+        e_th = wrap_angle(ref_theta - th)
+        err = np.array([e_x, e_y, e_th], dtype=np.float64)
+
+        # Keep linearized velocity bounded away from zero so (A_d, B_d) remains controllable
+        v_lin = float(np.sign(ref_v) * max(abs(ref_v), 0.20)) if abs(ref_v) > 1e-4 else 0.20
+
+        A_c = np.array(
+            [
+                [0.0, ref_omega, 0.0],
+                [-ref_omega, 0.0, v_lin],
+                [0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        B_c = np.array(
+            [
+                [-1.0, 0.0],
+                [0.0, 0.0],
+                [0.0, -1.0],
+            ],
+            dtype=np.float64,
+        )
+
+        A_d = np.eye(3) + A_c * self.dt
+        B_d = B_c * self.dt
+
+        P = solve_discrete_are(A_d, B_d, self.Q, self.R)
+        K = np.linalg.solve(self.R + B_d.T @ P @ B_d, B_d.T @ P @ A_d)
+        du = -K @ err
+
+        v_cmd = ref_v + float(du[0])
+        w_cmd = ref_omega + float(du[1])
+        return v_cmd, w_cmd
+
+
+class PurePursuitTracker:
+    """Geometric Pure Pursuit path tracker (baseline for comparison)."""
+
+    def __init__(self, base_lookahead: float = 0.45, k_v: float = 0.25) -> None:
+        self.base_lookahead = base_lookahead
+        self.k_v = k_v
+
+    def compute_control(
+        self,
+        state: np.ndarray,
+        traj: ReferenceTrajectory,
+        nearest_idx: int,
+    ) -> Tuple[float, float]:
+        """Select a lookahead point along `traj` and compute curvature steering."""
+        x, y, th = state
+        v_ref = float(traj.v[nearest_idx])
+        ld = self.base_lookahead + self.k_v * abs(v_ref)
+
+        target_idx = nearest_idx
+        for i in range(nearest_idx, len(traj.x)):
+            if np.hypot(traj.x[i] - x, traj.y[i] - y) >= ld:
+                target_idx = i
+                break
+        else:
+            target_idx = len(traj.x) - 1
+
+        dx = traj.x[target_idx] - x
+        dy = traj.y[target_idx] - y
+        dist = float(np.hypot(dx, dy))
+        if dist < 1e-4:
+            return 0.0, 0.0
+
+        y_local = -np.sin(th) * dx + np.cos(th) * dy
+        curvature = 2.0 * y_local / max(dist * dist, 1e-4)
+
+        dist_goal = float(np.hypot(traj.x[-1] - x, traj.y[-1] - y))
+        v_cmd = max(v_ref, 0.22) if dist_goal > 0.12 else 0.0
+        w_cmd = v_cmd * curvature
+        return v_cmd, w_cmd
+
+
+class GaussianCBFSafetyFilter:
+    """Control Barrier Function (CBF-QP) safety filter over 3DGS 2D obstacle ellipses.
+
+    Uses a shifted front control point `p_front = p + l_cbf * [cos(th), sin(th)]`
+    so that both linear velocity `v` and angular velocity `omega` appear with
+    relative degree 1 in the barrier constraint, enabling active steering around
+    Gaussian ellipsoids rather than merely braking.
+    """
+
+    def __init__(
+        self,
+        cfg: RoverConfig,
+        l_cbf: float = 0.16,
+        gamma: float = 2.8,
+        activation_dist: float = 0.40,
+        safety_buffer: float = 0.02,
+    ) -> None:
+        self.cfg = cfg
+        self.l_cbf = l_cbf
+        self.gamma = gamma
+        self.activation_dist = activation_dist
+        self.eff_radius = cfg.radius + safety_buffer
+
+    def filter(
+        self,
+        state: np.ndarray,
+        u_nom: Tuple[float, float],
+        obstacles: ObstacleEllipses2D,
+    ) -> Tuple[float, float, bool, float]:
+        """Project nominal command `[v_nom, omega_nom]` onto the CBF-safe control set.
+
+        Returns:
+            v_safe, omega_safe, intervened, min_axle_clearance
+        """
+        x, y, th = state
+        p_axle = np.array([x, y], dtype=np.float64)
+        min_axle_clr, _, _ = obstacles.query_clearance_and_grad(
+            p_axle, robot_radius=self.cfg.radius, search_margin=0.8
+        )
+
+        c, s = np.cos(th), np.sin(th)
+        heading = np.array([c, s], dtype=np.float64)
+        p_front = p_axle + self.l_cbf * heading
+        if len(obstacles.centers) == 0 or obstacles.kdtree is None:
+            return u_nom[0], u_nom[1], False, min_axle_clr
+
+        max_bound = float(np.max(obstacles.bound_radii))
+        candidates = obstacles.kdtree.query_ball_point(
+            p_front, r=max_bound + self.eff_radius + self.activation_dist
+        )
+        if not candidates:
+            return u_nom[0], u_nom[1], False, min_axle_clr
+
+        idx_arr = np.asarray(candidates, dtype=np.int64)
+        dists_f, grads_f = obstacles.batch_distance_and_grad(p_front, idx_arr)
+        h_front = dists_f - self.eff_radius
+
+        active = h_front < self.activation_dist
+        if not np.any(active):
+            return u_nom[0], u_nom[1], False, min_axle_clr
+
+        act_idx = idx_arr[active]
+        h_act_f = h_front[active]
+        g_act_f = grads_f[active]
+        if len(h_act_f) > 10:
+            order = np.argsort(h_act_f)[:10]
+            act_idx = act_idx[order]
+            h_act_f = h_act_f[order]
+            g_act_f = g_act_f[order]
+
+        # Also enforce axle center clearance so rear of chassis never clips while turning
+        dists_a, grads_a = obstacles.batch_distance_and_grad(p_axle, act_idx)
+        h_act_a = dists_a - self.eff_radius
+
+        J = np.array([[c, -self.l_cbf * s], [s, self.l_cbf * c]], dtype=np.float64)
+        A_front = g_act_f @ J
+        b_front = self.gamma * h_act_f
+
+        A_axle = np.column_stack([grads_a @ heading, np.zeros(len(act_idx))])
+        b_axle = self.gamma * h_act_a
+
+        A_ub = np.vstack([A_front, A_axle])
+        b_ub = np.concatenate([b_front, b_axle])
+
+        u0 = np.array(
+            [
+                np.clip(u_nom[0], self.cfg.v_min, self.cfg.v_max),
+                np.clip(u_nom[1], -self.cfg.omega_max, self.cfg.omega_max),
+            ],
+            dtype=np.float64,
+        )
+
+        # Fast-path: if nominal control already satisfies all CBF constraints, skip QP
+        if np.all(A_ub @ u0 + b_ub >= -1e-6):
+            return float(u0[0]), float(u0[1]), False, min_axle_clr
+
+        # Break head-on symmetry so reactive CBF steers smoothly around unmapped obstacles
+        closest = int(np.argmin(h_act_f))
+        n_closest = g_act_f[closest]
+        head_on = float(np.dot(n_closest, heading))
+        u_pref = u0.copy()
+        if head_on < -0.35 and h_act_f[closest] < 0.28:
+            cross_z = heading[0] * n_closest[1] - heading[1] * n_closest[0]
+            steer_dir = 1.0 if cross_z >= 0.0 else -1.0
+            u_pref[1] = float(np.clip(u0[1] + 1.4 * steer_dir, -self.cfg.omega_max, self.cfg.omega_max))
+
+        # Prefer steering around obstacles (smaller w_w) over stalling to v=0
+        w_v, w_w = 3.5, 0.20
+
+        def obj(u: np.ndarray) -> float:
+            dv = u[0] - u_pref[0]
+            dw = u[1] - u_pref[1]
+            return 0.5 * (w_v * dv * dv + w_w * dw * dw)
+
+        def jac(u: np.ndarray) -> np.ndarray:
+            return np.array([w_v * (u[0] - u_pref[0]), w_w * (u[1] - u_pref[1])], dtype=np.float64)
+
+        constraints = {
+            "type": "ineq",
+            "fun": lambda u: A_ub @ u + b_ub,
+            "jac": lambda u: A_ub,
+        }
+        bounds = [(self.cfg.v_min, self.cfg.v_max), (-self.cfg.omega_max, self.cfg.omega_max)]
+
+        res = minimize(obj, u_pref, jac=jac, bounds=bounds, constraints=constraints, method="SLSQP")
+        if res.success:
+            u_safe = res.x
+        else:
+            u_safe = np.array([0.0, u_pref[1]], dtype=np.float64)
+
+        intervened = bool(np.linalg.norm(u_safe - u0) > 1e-3)
+        return float(u_safe[0]), float(u_safe[1]), intervened, min_axle_clr

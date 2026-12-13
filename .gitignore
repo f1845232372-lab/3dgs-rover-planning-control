@@ -1,0 +1,18 @@
+# Python bytecode & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Generated simulation outputs & large 3DGS point clouds
+outputs/
+*.ply
+
+# IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
