@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 from scipy.linalg import solve_discrete_are
@@ -38,8 +38,15 @@ class DiffDriveRover:
         self.v_act = 0.0
         self.omega_act = 0.0
 
-    def step(self, v_cmd: float, omega_cmd: float, dt: float) -> np.ndarray:
-        """Advance rover state by `dt` seconds under clipped velocity commands."""
+    def step(
+        self,
+        v_cmd: float,
+        omega_cmd: float,
+        dt: float,
+        dist_v: float = 0.0,
+        dist_omega: float = 0.0,
+    ) -> np.ndarray:
+        """Advance rover state by `dt` seconds under clipped velocity commands and optional disturbance."""
         v_target = float(np.clip(v_cmd, self.cfg.v_min, self.cfg.v_max))
         w_target = float(np.clip(omega_cmd, -self.cfg.omega_max, self.cfg.omega_max))
 
@@ -47,12 +54,15 @@ class DiffDriveRover:
         self.v_act += alpha * (v_target - self.v_act)
         self.omega_act += alpha * (w_target - self.omega_act)
 
+        v_eff = self.v_act + dist_v
+        w_eff = self.omega_act + dist_omega
+
         x, y, th = self.state
         # Midpoint integration for better accuracy on curved paths
-        th_mid = th + 0.5 * self.omega_act * dt
-        x_next = x + self.v_act * np.cos(th_mid) * dt
-        y_next = y + self.v_act * np.sin(th_mid) * dt
-        th_next = wrap_angle(th + self.omega_act * dt)
+        th_mid = th + 0.5 * w_eff * dt
+        x_next = x + v_eff * np.cos(th_mid) * dt
+        y_next = y + v_eff * np.sin(th_mid) * dt
+        th_next = wrap_angle(th + w_eff * dt)
 
         self.state = np.array([x_next, y_next, th_next], dtype=np.float64)
         return self.state.copy()
@@ -193,6 +203,7 @@ class GaussianCBFSafetyFilter:
         state: np.ndarray,
         u_nom: Tuple[float, float],
         obstacles: ObstacleEllipses2D,
+        u_prev: Optional[Tuple[float, float]] = None,
     ) -> Tuple[float, float, bool, float]:
         """Project nominal command `[v_nom, omega_nom]` onto the CBF-safe control set.
 
@@ -205,18 +216,26 @@ class GaussianCBFSafetyFilter:
             p_axle, robot_radius=self.cfg.radius, search_margin=0.8
         )
 
+        u0 = np.array(
+            [
+                np.clip(u_nom[0], self.cfg.v_min, self.cfg.v_max),
+                np.clip(u_nom[1], -self.cfg.omega_max, self.cfg.omega_max),
+            ],
+            dtype=np.float64,
+        )
+
         c, s = np.cos(th), np.sin(th)
         heading = np.array([c, s], dtype=np.float64)
         p_front = p_axle + self.l_cbf * heading
         if len(obstacles.centers) == 0 or obstacles.kdtree is None:
-            return u_nom[0], u_nom[1], False, min_axle_clr
+            return float(u0[0]), float(u0[1]), False, min_axle_clr
 
         max_bound = float(np.max(obstacles.bound_radii))
         candidates = obstacles.kdtree.query_ball_point(
             p_front, r=max_bound + self.eff_radius + self.activation_dist
         )
         if not candidates:
-            return u_nom[0], u_nom[1], False, min_axle_clr
+            return float(u0[0]), float(u0[1]), False, min_axle_clr
 
         idx_arr = np.asarray(candidates, dtype=np.int64)
         dists_f, grads_f = obstacles.batch_distance_and_grad(p_front, idx_arr)
@@ -224,7 +243,7 @@ class GaussianCBFSafetyFilter:
 
         active = h_front < self.activation_dist
         if not np.any(active):
-            return u_nom[0], u_nom[1], False, min_axle_clr
+            return float(u0[0]), float(u0[1]), False, min_axle_clr
 
         act_idx = idx_arr[active]
         h_act_f = h_front[active]
@@ -249,14 +268,6 @@ class GaussianCBFSafetyFilter:
         A_ub = np.vstack([A_front, A_axle])
         b_ub = np.concatenate([b_front, b_axle])
 
-        u0 = np.array(
-            [
-                np.clip(u_nom[0], self.cfg.v_min, self.cfg.v_max),
-                np.clip(u_nom[1], -self.cfg.omega_max, self.cfg.omega_max),
-            ],
-            dtype=np.float64,
-        )
-
         # Fast-path: if nominal control already satisfies all CBF constraints, skip QP
         if np.all(A_ub @ u0 + b_ub >= -1e-6):
             return float(u0[0]), float(u0[1]), False, min_axle_clr
@@ -271,16 +282,25 @@ class GaussianCBFSafetyFilter:
             steer_dir = 1.0 if cross_z >= 0.0 else -1.0
             u_pref[1] = float(np.clip(u0[1] + 1.4 * steer_dir, -self.cfg.omega_max, self.cfg.omega_max))
 
-        # Prefer steering around obstacles (smaller w_w) over stalling to v=0
-        w_v, w_w = 3.5, 0.20
+        # Prefer steering smoothly around obstacles without violent single-step yaw snaps
+        w_v, w_w = 3.0, 0.40
+        w_sw = 0.45 if u_prev is not None else 0.0
+        w_ref_prev = float(u_prev[1]) if u_prev is not None else float(u_pref[1])
 
         def obj(u: np.ndarray) -> float:
             dv = u[0] - u_pref[0]
             dw = u[1] - u_pref[1]
-            return 0.5 * (w_v * dv * dv + w_w * dw * dw)
+            dw_prev = u[1] - w_ref_prev
+            return 0.5 * (w_v * dv * dv + w_w * dw * dw + w_sw * dw_prev * dw_prev)
 
         def jac(u: np.ndarray) -> np.ndarray:
-            return np.array([w_v * (u[0] - u_pref[0]), w_w * (u[1] - u_pref[1])], dtype=np.float64)
+            return np.array(
+                [
+                    w_v * (u[0] - u_pref[0]),
+                    w_w * (u[1] - u_pref[1]) + w_sw * (u[1] - w_ref_prev),
+                ],
+                dtype=np.float64,
+            )
 
         constraints = {
             "type": "ineq",
@@ -297,3 +317,34 @@ class GaussianCBFSafetyFilter:
 
         intervened = bool(np.linalg.norm(u_safe - u0) > 1e-3)
         return float(u_safe[0]), float(u_safe[1]), intervened, min_axle_clr
+
+
+def apply_rate_and_grip_limits(
+    u_cmd: Tuple[float, float],
+    u_prev: Tuple[float, float],
+    dt: float,
+    cfg: RoverConfig,
+    max_dv_rate: float = 2.8,
+    max_dw_rate: float = 6.0,
+    a_lat_cap: float = 1.25,
+    emergency: bool = False,
+) -> Tuple[float, float]:
+    """Enforce actuator slew-rate limits and lateral tire-grip ceiling |v * w| <= a_lat_cap.
+
+    Relaxed during emergency close-range braking (`emergency=True`) so safety always wins.
+    """
+    v_c = float(np.clip(u_cmd[0], cfg.v_min, cfg.v_max))
+    w_c = float(np.clip(u_cmd[1], -cfg.omega_max, cfg.omega_max))
+
+    if not emergency:
+        dv_max = max_dv_rate * dt
+        dw_max = max_dw_rate * dt
+        v_c = float(np.clip(v_c, u_prev[0] - dv_max, u_prev[0] + dv_max))
+        w_c = float(np.clip(w_c, u_prev[1] - dw_max, u_prev[1] + dw_max))
+
+        # Traction/ESP cap: if cornering load exceeds a_lat_cap, gently trim linear speed
+        a_lat_mag = abs(v_c * w_c)
+        if a_lat_mag > a_lat_cap and abs(w_c) > 1e-4:
+            v_c = float(np.sign(v_c) * min(abs(v_c), a_lat_cap / abs(w_c)))
+
+    return v_c, w_c

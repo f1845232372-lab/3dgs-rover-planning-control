@@ -227,102 +227,364 @@ def yaw_to_quat(yaw: float) -> np.ndarray:
     return np.array([np.cos(half), 0.0, 0.0, np.sin(half)], dtype=np.float64)
 
 
-def _add_gaussian_cluster(
+def _add_textured_box(
     rng: np.random.Generator,
     center: Tuple[float, float, float],
     span: Tuple[float, float, float],
     yaw: float,
-    count: int,
     color: Tuple[float, float, float],
-    scale_range: Tuple[float, float],
+    spacing: float,
+    means_list: list,
+    scales_list: list,
+    rots_list: list,
+    opacities_list: list,
+    colors_list: list,
+    include_top: bool = True,
+    striped: bool = False,
+) -> None:
+    """Populate outer faces of a 3D box/wall with crisp surface-aligned 3D Gaussians."""
+    lx, ly, lz = span
+    c_y, s_y = np.cos(yaw), np.sin(yaw)
+    rot_z = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]])
+
+    nx = max(2, int(np.ceil(lx / spacing)))
+    ny = max(2, int(np.ceil(ly / spacing)))
+    nz = max(2, int(np.ceil(lz / spacing)))
+
+    xs = np.linspace(-0.5 * lx + 0.5 * lx / nx, 0.5 * lx - 0.5 * lx / nx, nx) if nx > 1 else np.array([0.0])
+    ys = np.linspace(-0.5 * ly + 0.5 * ly / ny, 0.5 * ly - 0.5 * ly / ny, ny) if ny > 1 else np.array([0.0])
+    zs = np.linspace(-0.5 * lz + 0.5 * lz / nz, 0.5 * lz - 0.5 * lz / nz, nz) if nz > 1 else np.array([0.0])
+
+    s_tang = 0.46 * spacing
+    s_thick = 0.026
+    base_col = np.asarray(color, dtype=np.float64)
+
+    pts_local = []
+    sc_local = []
+    col_local = []
+
+    def _shade(z_rel: float, face_gain: float, idx_u: int, idx_v: int) -> np.ndarray:
+        # Subtle vertical baseboard/highlight gradient + optional stripe/brick pattern
+        vert = 0.80 + 0.25 * (z_rel + 0.5)
+        tex = 1.0
+        if striped and ((idx_u + idx_v) % 2 == 0):
+            tex = 0.78
+        elif z_rel < -0.28:
+            vert *= 0.72
+        c = base_col * face_gain * vert * tex + rng.normal(0.0, 0.018, size=3)
+        return np.clip(c, 0.0, 1.0)
+
+    # +/- X faces (recessed slightly so 2-sigma envelope stays flush with box span)
+    for sign_x, gain in ((1.0, 1.02), (-1.0, 0.84)):
+        x_val = sign_x * max(0.01, 0.5 * lx - 1.5 * s_thick)
+        for iy, y_val in enumerate(ys):
+            for iz, z_val in enumerate(zs):
+                pts_local.append([x_val, y_val, z_val])
+                sc_local.append([s_thick, s_tang, s_tang])
+                col_local.append(_shade(z_val / max(lz, 1e-3), gain, iy, iz))
+
+    # +/- Y faces
+    for sign_y, gain in ((1.0, 0.94), (-1.0, 0.76)):
+        y_val = sign_y * max(0.01, 0.5 * ly - 1.5 * s_thick)
+        for ix, x_val in enumerate(xs):
+            for iz, z_val in enumerate(zs):
+                pts_local.append([x_val, y_val, z_val])
+                sc_local.append([s_tang, s_thick, s_tang])
+                col_local.append(_shade(z_val / max(lz, 1e-3), gain, ix, iz))
+
+    # Top face
+    if include_top:
+        z_val = 0.5 * lz - 0.02
+        for ix, x_val in enumerate(xs):
+            for iy, y_val in enumerate(ys):
+                pts_local.append([x_val, y_val, z_val])
+                sc_local.append([s_tang, s_tang, s_thick])
+                c_top = np.clip(base_col * 1.14 + rng.normal(0.0, 0.015, size=3), 0.0, 1.0)
+                col_local.append(c_top)
+
+    pts_arr = np.asarray(pts_local, dtype=np.float64)
+    world_pts = pts_arr @ rot_z.T + np.asarray(center, dtype=np.float64)
+    count = len(world_pts)
+
+    means_list.append(world_pts)
+    scales_list.append(np.asarray(sc_local, dtype=np.float64))
+    rots_list.append(np.tile(yaw_to_quat(yaw), (count, 1)))
+    opacities_list.append(rng.uniform(0.92, 0.99, size=count))
+    colors_list.append(np.asarray(col_local, dtype=np.float64))
+
+
+def create_demo_3dgs_scene(seed: int = 42) -> GaussianScene:
+    """Create a rich, surface-textured synthetic 3DGS indoor room scene (12m x 10m).
+
+    Includes:
+    - Crisp checkerboard floor tiles at z ~ -0.015m (filtered out by z_min = 0.05m).
+    - Four architectural perimeter walls so camera views never look into empty void.
+    - Seven shaded, surface-aligned indoor walls/crates/pillars.
+    - An overhead safety gantry beam along the corridor at z = 1.48m (rover passes under).
+    - Subtle low-opacity floaters to verify opacity pruning.
+    """
+    rng = np.random.default_rng(seed)
+    means_l, scales_l, rots_l, opac_l, cols_l = [], [], [], [], []
+
+    # 1. Crisp checkerboard floor tiles (z = -0.015m, ignored by obstacle height band)
+    tile = 0.34
+    fx = np.arange(0.17, 12.0, tile)
+    fy = np.arange(0.17, 10.0, tile)
+    gx, gy = np.meshgrid(fx, fy, indexing="ij")
+    ix_g, iy_g = np.meshgrid(np.arange(len(fx)), np.arange(len(fy)), indexing="ij")
+    checker = ((ix_g + iy_g) % 2 == 0).ravel()
+
+    floor_pts = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, -0.015)])
+    n_floor = len(floor_pts)
+    floor_cols = np.where(
+        checker[:, None],
+        np.array([[0.89, 0.86, 0.79]]),
+        np.array([[0.64, 0.68, 0.73]]),
+    )
+    floor_cols = np.clip(floor_cols + rng.normal(0.0, 0.015, size=(n_floor, 3)), 0.0, 1.0)
+
+    means_l.append(floor_pts)
+    scales_l.append(np.tile([0.16, 0.16, 0.012], (n_floor, 1)))
+    rots_l.append(np.tile(yaw_to_quat(0.0), (n_floor, 1)))
+    opac_l.append(np.full(n_floor, 0.96, dtype=np.float64))
+    cols_l.append(floor_cols)
+
+    # 2. Enclosing room perimeter walls (placed flush along room boundary 0..12 x 0..10)
+    wall_col = (0.76, 0.78, 0.82)
+    perimeter = [
+        ((6.0, -0.04, 0.61), (12.2, 0.10, 1.22), 0.0),
+        ((6.0, 10.04, 0.61), (12.2, 0.10, 1.22), 0.0),
+        ((-0.04, 5.0, 0.61), (0.10, 10.2, 1.22), 0.0),
+        ((12.04, 5.0, 0.61), (0.10, 10.2, 1.22), 0.0),
+    ]
+    for center, span, yaw in perimeter:
+        _add_textured_box(
+            rng, center, span, yaw, wall_col, 0.36,
+            means_l, scales_l, rots_l, opac_l, cols_l, include_top=False,
+        )
+
+    # 3. Crisp surface-tiled indoor obstacles (same navigable layout, higher geometric fidelity)
+    obstacles = [
+        # (center_xyz, span_xyz, yaw_rad, rgb, spacing, striped)
+        ((3.2, 3.2, 0.55), (0.36, 4.2, 1.10), 0.15, (0.76, 0.32, 0.25), 0.24, False),
+        ((6.4, 6.6, 0.55), (0.36, 4.4, 1.10), -0.22, (0.24, 0.48, 0.72), 0.24, False),
+        ((5.0, 2.1, 0.42), (1.30, 1.00, 0.84), 0.45, (0.82, 0.58, 0.20), 0.22, True),
+        ((8.4, 3.0, 0.50), (1.50, 0.90, 1.00), -0.55, (0.28, 0.64, 0.44), 0.22, False),
+        ((9.3, 7.2, 0.55), (1.10, 1.10, 1.10), 0.20, (0.58, 0.34, 0.68), 0.22, True),
+        ((2.1, 7.6, 0.50), (1.40, 1.10, 1.00), 0.70, (0.74, 0.42, 0.24), 0.22, True),
+        ((7.2, 4.5, 0.45), (0.75, 0.75, 0.90), 0.0, (0.86, 0.28, 0.28), 0.20, False),
+    ]
+    for center, span, yaw, col, spacing, striped in obstacles:
+        _add_textured_box(
+            rng, center, span, yaw, col, spacing,
+            means_l, scales_l, rots_l, opac_l, cols_l, include_top=True, striped=striped,
+        )
+
+    # 4. Overhead clearance gantry beam across the corridor at z = 1.48m (rover passes safely beneath)
+    _add_textured_box(
+        rng,
+        (4.7, 7.5, 1.48),
+        (0.32, 3.2, 0.24),
+        -0.85,
+        (0.92, 0.72, 0.14),
+        0.18,
+        means_l,
+        scales_l,
+        rots_l,
+        opac_l,
+        cols_l,
+        include_top=True,
+        striped=True,
+    )
+
+    # 5. Subtle low-opacity reconstruction floaters (filtered out by min_opacity = 0.25)
+    n_floaters = 14
+    means_l.append(rng.uniform([1.5, 1.5, 0.20], [10.5, 8.5, 0.9], size=(n_floaters, 3)))
+    scales_l.append(rng.uniform(0.03, 0.06, size=(n_floaters, 3)))
+    rots_l.append(np.tile(yaw_to_quat(0.0), (n_floaters, 1)))
+    opac_l.append(rng.uniform(0.03, 0.12, size=n_floaters))
+    cols_l.append(rng.uniform(0.4, 0.7, size=(n_floaters, 3)))
+
+    return GaussianScene(
+        means=np.vstack(means_l),
+        scales=np.vstack(scales_l),
+        rotations=np.vstack(rots_l),
+        opacities=np.concatenate(opac_l),
+        colors=np.vstack(cols_l),
+    )
+
+
+def _add_hollow_shelf(
+    rng: np.random.Generator,
+    center_xy: Tuple[float, float],
+    span: Tuple[float, float, float],
+    yaw: float,
+    box_colors: Tuple[Tuple[float, float, float], Tuple[float, float, float]],
     means_list: list,
     scales_list: list,
     rots_list: list,
     opacities_list: list,
     colors_list: list,
 ) -> None:
-    """Populate a structured obstacle (wall, table, box, pillar) with anisotropic 3D Gaussians."""
-    local_pts = rng.uniform(-0.5, 0.5, size=(count, 3)) * np.asarray(span, dtype=np.float64)
+    """Build a multi-tier hollow warehouse shelf (4 steel posts + 2 decks + cargo crates)."""
+    cx, cy = center_xy
+    lx, ly, lz = span
     c_y, s_y = np.cos(yaw), np.sin(yaw)
-    rot_z = np.array([[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]])
-    world_pts = local_pts @ rot_z.T + np.asarray(center, dtype=np.float64)
+    rot2 = np.array([[c_y, -s_y], [s_y, c_y]])
 
-    base_s = rng.uniform(scale_range[0], scale_range[1], size=(count, 3))
-    # Align dominant Gaussian anisotropy roughly along obstacle shape
-    scales = base_s * np.clip(np.asarray(span) / max(span), 0.35, 1.0)
-    scales = np.maximum(scales, 0.05)
+    def _world_xy(dx: float, dy: float) -> Tuple[float, float]:
+        p = rot2 @ np.array([dx, dy])
+        return float(cx + p[0]), float(cy + p[1])
 
-    yaws = yaw + rng.normal(0.0, 0.08, size=count)
-    rots = np.array([yaw_to_quat(float(a)) for a in yaws])
-    opacities = rng.uniform(0.82, 0.99, size=count)
-    jitter = rng.normal(0.0, 0.05, size=(count, 3))
-    cols = np.clip(np.asarray(color)[None, :] + jitter, 0.0, 1.0)
+    # 4 corner steel posts
+    post_col = (0.24, 0.27, 0.32)
+    hx, hy = 0.5 * lx - 0.06, 0.5 * ly - 0.06
+    for sx in (-hx, hx):
+        for sy in (-hy, hy):
+            px, py = _world_xy(sx, sy)
+            _add_textured_box(
+                rng, (px, py, 0.5 * lz), (0.09, 0.09, lz), yaw, post_col, 0.16,
+                means_list, scales_list, rots_list, opacities_list, colors_list,
+                include_top=False,
+            )
 
-    means_list.append(world_pts)
-    scales_list.append(scales)
-    rots_list.append(rots)
-    opacities_list.append(opacities)
-    colors_list.append(cols)
+    # Lower and upper wooden deck boards (thin plates leave open bays between posts)
+    wood_col = (0.68, 0.54, 0.36)
+    for deck_z in (0.18, 0.68):
+        _add_textured_box(
+            rng, (cx, cy, deck_z), (lx, ly, 0.06), yaw, wood_col, 0.22,
+            means_list, scales_list, rots_list, opacities_list, colors_list,
+            include_top=True,
+        )
+
+    # Cargo crates placed asymmetrically on lower & upper decks for hollow depth cues
+    b1x, b1y = _world_xy(-0.22 * lx, 0.0)
+    _add_textured_box(
+        rng, (b1x, b1y, 0.40), (0.38 * lx, 0.72 * ly, 0.34), yaw, box_colors[0], 0.16,
+        means_list, scales_list, rots_list, opacities_list, colors_list,
+        include_top=True, striped=True,
+    )
+    b2x, b2y = _world_xy(0.22 * lx, 0.0)
+    _add_textured_box(
+        rng, (b2x, b2y, 0.90), (0.38 * lx, 0.72 * ly, 0.34), yaw, box_colors[1], 0.16,
+        means_list, scales_list, rots_list, opacities_list, colors_list,
+        include_top=True, striped=False,
+    )
 
 
-def create_demo_3dgs_scene(seed: int = 42) -> GaussianScene:
-    """Create a realistic synthetic 3DGS indoor courtyard scene (12m x 10m).
+def create_warehouse_3dgs_scene(seed: int = 42) -> GaussianScene:
+    """Create a challenging 14m x 10m indoor warehouse 3DGS maze for stress-testing planning & control.
 
-    Includes:
-    - Ground floor Gaussians near z = 0 (must be filtered out by rover height band).
-    - Overhead beam/arch Gaussians near z = 2.0m (rover fits safely underneath!).
-    - Low-opacity floating noise Gaussians ("floaters") that must be pruned.
-    - Solid anisotropic walls, pillars, crates, and angled barriers.
+    Features:
+    - No outer-wall shortcut: forces a ~22m multi-turn route through the interior.
+    - Deceptive dead-end shelf alcove visible from start.
+    - Two narrow doorway gantries (~1.20m wide) with overhead caution beams at z = 1.40m.
+    - Tight hairpin U-turn around baffle wall #2 followed by a staggered S-bend slalom
+      between multi-tier hollow shelving racks.
+    - Checkerboard floor with amber threshold markings at both narrow doorways.
     """
     rng = np.random.default_rng(seed)
     means_l, scales_l, rots_l, opac_l, cols_l = [], [], [], [], []
 
-    # 1. Floor surface (flat disc Gaussians at z ~ -0.02, ignored by obstacle height slice)
-    n_floor = 450
-    floor_xy = rng.uniform([0.0, 0.0], [12.0, 10.0], size=(n_floor, 2))
-    floor_z = rng.normal(-0.02, 0.01, size=(n_floor, 1))
-    means_l.append(np.hstack([floor_xy, floor_z]))
-    scales_l.append(np.column_stack([rng.uniform(0.25, 0.55, (n_floor, 2)), np.full(n_floor, 0.015)]))
-    rots_l.append(np.array([yaw_to_quat(float(a)) for a in rng.uniform(0, np.pi, n_floor)]))
-    opac_l.append(rng.uniform(0.75, 0.95, n_floor))
-    cols_l.append(np.clip(np.array([0.82, 0.80, 0.76]) + rng.normal(0, 0.04, (n_floor, 3)), 0, 1))
+    # 1. Checkerboard floor with doorway threshold highlights
+    tile = 0.42
+    fx = np.arange(0.21, 14.0, tile)
+    fy = np.arange(0.21, 10.0, tile)
+    gx, gy = np.meshgrid(fx, fy, indexing="ij")
+    ix_g, iy_g = np.meshgrid(np.arange(len(fx)), np.arange(len(fy)), indexing="ij")
+    x_flat = gx.ravel()
+    y_flat = gy.ravel()
+    checker = ((ix_g + iy_g) % 2 == 0).ravel()
 
-    # 2. Angled walls & corridor baffles
-    obstacles = [
-        # (center_xyz, span_xyz, yaw_rad, count, rgb, scale_range)
-        ((3.2, 3.2, 0.55), (0.35, 4.2, 1.1), 0.15, 55, (0.72, 0.34, 0.28), (0.14, 0.24)),
-        ((6.4, 6.6, 0.55), (0.35, 4.4, 1.1), -0.22, 55, (0.28, 0.48, 0.68), (0.14, 0.24)),
-        ((5.0, 2.1, 0.40), (1.3, 1.0, 0.8), 0.45, 35, (0.78, 0.56, 0.22), (0.12, 0.20)),
-        ((8.4, 3.0, 0.50), (1.5, 0.9, 1.0), -0.55, 40, (0.32, 0.62, 0.44), (0.12, 0.20)),
-        ((9.3, 7.2, 0.55), (1.1, 1.1, 1.1), 0.20, 35, (0.58, 0.36, 0.66), (0.12, 0.20)),
-        ((2.1, 7.6, 0.50), (1.4, 1.1, 1.0), 0.70, 35, (0.70, 0.42, 0.28), (0.12, 0.20)),
-        ((7.2, 4.5, 0.45), (0.75, 0.75, 0.9), 0.0, 25, (0.85, 0.32, 0.32), (0.12, 0.18)),
-    ]
-    for center, span, yaw, count, col, s_range in obstacles:
-        _add_gaussian_cluster(rng, center, span, yaw, count, col, s_range, means_l, scales_l, rots_l, opac_l, cols_l)
-
-    # 3. Overhead archway beam at z = 2.0m (above rover height, demonstrates 3D height filtering)
-    _add_gaussian_cluster(
-        rng,
-        (6.0, 5.0, 2.05),
-        (0.5, 6.0, 0.35),
-        0.0,
-        40,
-        (0.50, 0.50, 0.55),
-        (0.15, 0.25),
-        means_l,
-        scales_l,
-        rots_l,
-        opac_l,
-        cols_l,
+    floor_pts = np.column_stack([x_flat, y_flat, np.full(gx.size, -0.015)])
+    n_floor = len(floor_pts)
+    floor_cols = np.where(
+        checker[:, None],
+        np.array([[0.88, 0.86, 0.80]]),
+        np.array([[0.64, 0.69, 0.74]]),
     )
+    # Paint yellow-amber floor markings inside the two narrow gantry thresholds
+    gate1_zone = (np.abs(x_flat - 3.4) < 0.45) & (y_flat > 3.75) & (y_flat < 5.05)
+    gate2_zone = (np.abs(x_flat - 10.2) < 0.45) & (y_flat > 6.35) & (y_flat < 7.68)
+    floor_cols[gate1_zone | gate2_zone] = np.array([0.92, 0.76, 0.24])
+    floor_cols = np.clip(floor_cols + rng.normal(0.0, 0.015, size=(n_floor, 3)), 0.0, 1.0)
 
-    # 4. Low-opacity reconstruction floaters near path (should be filtered by opacity threshold)
-    n_floaters = 25
-    means_l.append(rng.uniform([1.5, 1.5, 0.15], [10.5, 8.5, 0.8], size=(n_floaters, 3)))
-    scales_l.append(rng.uniform(0.08, 0.20, size=(n_floaters, 3)))
-    rots_l.append(np.array([yaw_to_quat(float(a)) for a in rng.uniform(0, np.pi, n_floaters)]))
-    opac_l.append(rng.uniform(0.02, 0.12, size=n_floaters))
+    means_l.append(floor_pts)
+    scales_l.append(np.tile([0.20, 0.20, 0.012], (n_floor, 1)))
+    rots_l.append(np.tile(yaw_to_quat(0.0), (n_floor, 1)))
+    opac_l.append(np.full(n_floor, 0.96, dtype=np.float64))
+    cols_l.append(floor_cols)
+
+    # 2. Perimeter room walls (flush along 0..14 x 0..10 boundary)
+    perim_col = (0.74, 0.77, 0.81)
+    perimeter = [
+        ((7.0, -0.04, 0.61), (14.2, 0.10, 1.22), 0.0),
+        ((7.0, 10.04, 0.61), (14.2, 0.10, 1.22), 0.0),
+        ((-0.04, 5.0, 0.61), (0.10, 10.2, 1.22), 0.0),
+        ((14.04, 5.0, 0.61), (0.10, 10.2, 1.22), 0.0),
+    ]
+    for center, span, yaw in perimeter:
+        _add_textured_box(
+            rng, center, span, yaw, perim_col, 0.42,
+            means_l, scales_l, rots_l, opac_l, cols_l, include_top=False,
+        )
+
+    # 3. Structural baffle walls sealing outer shortcuts & creating two narrow doorways
+    baffles = [
+        # Wall #1 (x=3.4): lower y in [0, 3.8], upper y in [5.0, 10.0] -> Gate #1 y in [3.8, 5.0]
+        ((3.4, 1.90, 0.60), (0.24, 3.80, 1.20), 0.0, (0.72, 0.34, 0.28)),
+        ((3.4, 7.50, 0.60), (0.24, 5.00, 1.20), 0.0, (0.72, 0.34, 0.28)),
+        # Wall #2 (x=6.8): y in [2.4, 10.0] -> forces hairpin U-turn at bottom y in [0, 2.4]
+        ((6.8, 6.20, 0.60), (0.24, 7.60, 1.20), 0.0, (0.25, 0.48, 0.72)),
+        # Wall #3 (x=10.2): lower y in [0, 6.4], upper y in [7.64, 10.0] -> Gate #2 y in [6.4, 7.64]
+        ((10.2, 3.20, 0.60), (0.24, 6.40, 1.20), 0.0, (0.30, 0.58, 0.44)),
+        ((10.2, 8.82, 0.60), (0.24, 2.36, 1.20), 0.0, (0.30, 0.58, 0.44)),
+    ]
+    for center, span, yaw, col in baffles:
+        _add_textured_box(
+            rng, center, span, yaw, col, 0.30,
+            means_l, scales_l, rots_l, opac_l, cols_l, include_top=True, striped=False,
+        )
+
+    # 4. Two overhead caution gantry beams directly over Gate #1 and Gate #2 (z = 1.40m > z_max)
+    for gx_c, gy_c in ((3.4, 4.40), (10.2, 7.02)):
+        _add_textured_box(
+            rng, (gx_c, gy_c, 1.40), (0.28, 1.75, 0.22), 0.0, (0.94, 0.74, 0.14), 0.18,
+            means_l, scales_l, rots_l, opac_l, cols_l, include_top=True, striped=True,
+        )
+
+    # 5. Multi-tier hollow warehouse shelving racks (dead-end + Zone 2 + Zone 3 S-bend + Zone 4)
+    shelves = [
+        # Dead-end decoy alcove (top-left)
+        ((1.55, 7.45), (1.40, 0.68, 1.15), 0.0, ((0.82, 0.52, 0.18), (0.28, 0.58, 0.74))),
+        # Zone 2 upper landmark shelf
+        ((5.10, 7.65), (1.60, 0.70, 1.15), 0.0, ((0.64, 0.36, 0.68), (0.86, 0.58, 0.18))),
+        # Zone 3 staggered S-bend racks (force Right -> Left -> Right slalom going North)
+        ((7.85, 3.70), (1.42, 0.66, 1.15), 0.0, ((0.84, 0.36, 0.26), (0.32, 0.64, 0.46))),
+        ((9.15, 5.70), (1.42, 0.66, 1.15), 0.0, ((0.26, 0.50, 0.76), (0.86, 0.62, 0.20))),
+        # Zone 4 dispatch bay rack
+        ((12.35, 4.10), (1.50, 0.70, 1.15), -0.35, ((0.62, 0.34, 0.68), (0.80, 0.46, 0.24))),
+    ]
+    for c_xy, span, yaw, bcols in shelves:
+        _add_hollow_shelf(rng, c_xy, span, yaw, bcols, means_l, scales_l, rots_l, opac_l, cols_l)
+
+    # 6. Interior slalom crates adding turn resistance
+    crates = [
+        ((5.10, 3.45, 0.44), (0.80, 0.80, 0.88), 0.40, (0.86, 0.54, 0.18), 0.22, True),
+        ((11.65, 5.85, 0.40), (0.72, 0.72, 0.80), 0.50, (0.76, 0.30, 0.36), 0.22, True),
+    ]
+    for center, span, yaw, col, spacing, striped in crates:
+        _add_textured_box(
+            rng, center, span, yaw, col, spacing,
+            means_l, scales_l, rots_l, opac_l, cols_l, include_top=True, striped=striped,
+        )
+
+    # 7. Subtle low-opacity floaters (pruned by min_opacity = 0.25)
+    n_floaters = 16
+    means_l.append(rng.uniform([1.0, 1.0, 0.20], [13.0, 9.0, 0.9], size=(n_floaters, 3)))
+    scales_l.append(rng.uniform(0.03, 0.06, size=(n_floaters, 3)))
+    rots_l.append(np.tile(yaw_to_quat(0.0), (n_floaters, 1)))
+    opac_l.append(rng.uniform(0.03, 0.12, size=n_floaters))
     cols_l.append(rng.uniform(0.4, 0.7, size=(n_floaters, 3)))
 
     return GaussianScene(
@@ -437,6 +699,7 @@ def project_to_2d_obstacles(
     min_opacity: float = 0.25,
     max_scale: float = 1.5,
     n_sigma: float = 2.0,
+    dedup_cell: float = 0.04,
 ) -> ObstacleEllipses2D:
     """Filter valid obstacle Gaussians in rover height band and project 3D covariances to 2D.
 
@@ -488,6 +751,19 @@ def project_to_2d_obstacles(
     axes = n_sigma * np.sqrt(eigvals)
     centers = means[:, :2]
     bound_radii = axes[:, 0].copy()
+
+    # Collapse vertically stacked duplicate Gaussians at the same (x, y) column (keep widest)
+    if dedup_cell > 0.0 and len(centers) > 1:
+        order = np.argsort(-bound_radii)
+        q_xy = np.round(centers[order] / dedup_cell).astype(np.int64)
+        _, uniq_pos = np.unique(q_xy, axis=0, return_index=True)
+        keep_idx = order[np.sort(uniq_pos)]
+        centers = centers[keep_idx]
+        axes = axes[keep_idx]
+        eigvecs = eigvecs[keep_idx]
+        opacs = opacs[keep_idx]
+        cols = cols[keep_idx]
+        bound_radii = bound_radii[keep_idx]
 
     return ObstacleEllipses2D(
         centers=centers,

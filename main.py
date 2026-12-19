@@ -15,36 +15,127 @@ from controller import (
     LQRTracker,
     PurePursuitTracker,
     RoverConfig,
+    apply_rate_and_grip_limits,
 )
 from gaussian_scene import (
     GaussianScene,
     ObstacleEllipses2D,
+    _add_textured_box,
     create_demo_3dgs_scene,
+    create_warehouse_3dgs_scene,
     load_3dgs_ply,
     project_to_2d_obstacles,
     rasterize_occupancy_grid,
-    yaw_to_quat,
 )
 from planner import plan_astar, shortcut_path, smooth_and_parameterize
-from visualizer import SimulationLog, render_dashboard, save_animation_gif
+from visualizer import SimulationLog, render_dashboard, render_fpv_keyframes, save_animation_gif
 
 
-def build_unmapped_obstacle_near_path(ref_x: np.ndarray, ref_y: np.ndarray) -> ObstacleEllipses2D:
-    """Create a small unmapped Gaussian obstacle cluster along the planned trajectory.
+def build_unmapped_obstacles_along_path(
+    ref_x: np.ndarray,
+    ref_y: np.ndarray,
+    base_obstacles: ObstacleEllipses2D,
+    robot_radius: float,
+    count: int = 1,
+    seed: int = 7,
+) -> Tuple[GaussianScene, ObstacleEllipses2D]:
+    """Place `count` striped unmapped warning crates along open stretches of the planned route.
 
-    Used with `--unmapped-obstacle` to demonstrate real-time CBF-QP obstacle avoidance
-    when a newly observed obstacle is absent from the global A* map.
+    Splits the route into `count` zones and selects passable points with ample static
+    clearance (never blocking a narrow doorway) plus small randomized lateral jitter.
     """
-    mid = int(0.48 * len(ref_x))
-    cx, cy = float(ref_x[mid]), float(ref_y[mid])
+    rng = np.random.default_rng(seed)
+    n_pts = len(ref_x)
+    edges = np.linspace(int(0.14 * n_pts), int(0.86 * n_pts), count + 1, dtype=int)
+    palette = [
+        (0.95, 0.18, 0.14),  # bright crimson warning crate
+        (0.96, 0.45, 0.10),  # vivid hazard orange crate
+        (0.86, 0.14, 0.56),  # magenta temporary barrier
+    ]
+
+    chosen_xy = []
+    m_l, s_l, r_l, o_l, c_l = [], [], [], [], []
+    for seg_i in range(count):
+        lo, hi = int(edges[seg_i]), int(edges[seg_i + 1])
+        candidates = []
+        for idx in range(lo, max(lo + 1, hi), 3):
+            pt = np.array([ref_x[idx], ref_y[idx]], dtype=np.float64)
+            clr, _, _ = base_obstacles.query_clearance_and_grad(pt, robot_radius=robot_radius, search_margin=1.5)
+            # Keep spaced from previously placed unmapped obstacles
+            if chosen_xy and min(float(np.linalg.norm(pt - c)) for c in chosen_xy) < 2.2:
+                continue
+            candidates.append((clr, idx, pt))
+
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        # Pick randomly among top-5 widest corridor spots in this segment for realistic variety
+        top_k = candidates[: min(5, len(candidates))]
+        pick_clr, pick_idx, pick_pt = top_k[int(rng.integers(0, len(top_k)))]
+        if pick_clr < 0.35:
+            continue
+
+        # Small random lateral jitter (staying away from walls)
+        dx = float(ref_x[min(pick_idx + 2, n_pts - 1)] - ref_x[max(pick_idx - 2, 0)])
+        dy = float(ref_y[min(pick_idx + 2, n_pts - 1)] - ref_y[max(pick_idx - 2, 0)])
+        norm = max(float(np.hypot(dx, dy)), 1e-6)
+        lat = np.array([-dy / norm, dx / norm], dtype=np.float64)
+        jitter = float(rng.uniform(-0.10, 0.10))
+        cand_pt = pick_pt + jitter * lat
+        cand_clr, _, _ = base_obstacles.query_clearance_and_grad(cand_pt, robot_radius=robot_radius, search_margin=1.2)
+        final_pt = cand_pt if cand_clr > 0.32 else pick_pt
+        chosen_xy.append(final_pt)
+
+        col = palette[seg_i % len(palette)]
+        yaw = float(rng.uniform(-0.6, 0.6))
+        _add_textured_box(
+            rng,
+            (float(final_pt[0]), float(final_pt[1]), 0.34),
+            (0.32, 0.32, 0.68),
+            yaw,
+            col,
+            0.13,
+            m_l,
+            s_l,
+            r_l,
+            o_l,
+            c_l,
+            include_top=True,
+            striped=True,
+        )
+
+    if not m_l:
+        empty_scene = GaussianScene(
+            means=np.empty((0, 3)),
+            scales=np.empty((0, 3)),
+            rotations=np.empty((0, 4)),
+            opacities=np.empty((0,)),
+            colors=np.empty((0, 3)),
+        )
+        return empty_scene, project_to_2d_obstacles(empty_scene)
+
     extra_scene = GaussianScene(
-        means=np.array([[cx, cy, 0.45], [cx + 0.14, cy - 0.10, 0.45]], dtype=np.float64),
-        scales=np.array([[0.16, 0.12, 0.35], [0.13, 0.13, 0.35]], dtype=np.float64),
-        rotations=np.array([yaw_to_quat(0.4), yaw_to_quat(-0.3)], dtype=np.float64),
-        opacities=np.array([0.96, 0.94], dtype=np.float64),
-        colors=np.array([[0.95, 0.15, 0.15], [0.90, 0.25, 0.10]], dtype=np.float64),
+        means=np.vstack(m_l),
+        scales=np.vstack(s_l),
+        rotations=np.vstack(r_l),
+        opacities=np.concatenate(o_l),
+        colors=np.vstack(c_l),
     )
-    return project_to_2d_obstacles(extra_scene, z_min=0.05, z_max=1.25, min_opacity=0.25)
+    print(f"[Scenario] Placed {len(chosen_xy)} unmapped obstacle(s) along planned route (seed={seed}).")
+    return extra_scene, project_to_2d_obstacles(extra_scene, z_min=0.05, z_max=1.25, min_opacity=0.25)
+
+
+def merge_scenes(base: GaussianScene, extra: Optional[GaussianScene]) -> GaussianScene:
+    """Combine two GaussianScene objects for unified 3DGS rendering."""
+    if extra is None or len(extra.means) == 0:
+        return base
+    return GaussianScene(
+        means=np.vstack([base.means, extra.means]),
+        scales=np.vstack([base.scales, extra.scales]),
+        rotations=np.vstack([base.rotations, extra.rotations]),
+        opacities=np.concatenate([base.opacities, extra.opacities]),
+        colors=np.vstack([base.colors, extra.colors]),
+    )
 
 
 def merge_obstacles(base: ObstacleEllipses2D, extra: Optional[ObstacleEllipses2D]) -> ObstacleEllipses2D:
@@ -67,10 +158,14 @@ def merge_obstacles(base: ObstacleEllipses2D, extra: Optional[ObstacleEllipses2D
 
 def run_simulation(
     ply_path: Optional[str] = None,
+    scene_name: str = "warehouse",
     controller_name: str = "lqr",
     use_cbf: bool = True,
-    add_unmapped_obstacle: bool = False,
+    unmapped_count: int = 0,
+    unmapped_seed: int = 7,
     init_offset: bool = False,
+    add_disturbance: bool = False,
+    use_fpv: bool = True,
     make_gif: bool = False,
     show: bool = False,
 ) -> Tuple[SimulationLog, Path]:
@@ -83,11 +178,18 @@ def run_simulation(
         bounds = (float(x_lo), float(x_hi), float(y_lo), float(y_hi))
         start = (float(x_lo + 0.8), float(y_lo + 0.8))
         goal = (float(x_hi - 0.8), float(y_hi - 0.8))
-    else:
+    elif scene_name == "warehouse":
+        scene = create_warehouse_3dgs_scene(seed=42)
+        bounds = (0.0, 14.0, 0.0, 10.0)
+        start = (1.2, 1.4)
+        goal = (12.6, 8.6)
+    elif scene_name == "courtyard":
         scene = create_demo_3dgs_scene(seed=42)
         bounds = (0.0, 12.0, 0.0, 10.0)
         start = (1.0, 1.2)
         goal = (10.8, 8.6)
+    else:
+        raise ValueError(f"Unknown scene: {scene_name}")
 
     rover_cfg = RoverConfig()
     z_band = (0.05, 1.25)
@@ -111,14 +213,39 @@ def run_simulation(
     # 3. Global path planning + collision-safe shortcutting + time parameterization
     dt = 0.04
     astar_path = plan_astar(start, goal, occ_grid, xs, ys)
-    pruned_path = shortcut_path(astar_path, obstacles_2d, robot_radius=rover_cfg.radius, safety_margin=0.12)
+    pruned_path = shortcut_path(
+        astar_path, obstacles_2d, robot_radius=rover_cfg.radius, safety_margin=0.16, occ_grid=occ_grid, xs=xs, ys=ys
+    )
     ref_traj = smooth_and_parameterize(pruned_path, dt=dt, v_max=1.15, a_max=0.95, a_lat_max=0.85)
     plan_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Optional unmapped obstacle to showcase reactive CBF-QP avoidance + local replanning
-    extra_obs = build_unmapped_obstacle_near_path(ref_traj.x, ref_traj.y) if add_unmapped_obstacle else None
-    runtime_obstacles = merge_obstacles(obstacles_2d, extra_obs)
+    # Optional unmapped obstacle(s): exist in true physical world & 3DGS camera view,
+    # NEVER given to the planner/CBF in advance when FPV vision perception (M2) is active!
+    if unmapped_count > 0:
+        extra_scene, extra_obs = build_unmapped_obstacles_along_path(
+            ref_traj.x, ref_traj.y, obstacles_2d, rover_cfg.radius, count=unmapped_count, seed=unmapped_seed
+        )
+    else:
+        extra_scene, extra_obs = None, None
+    true_world_obstacles = merge_obstacles(obstacles_2d, extra_obs)
+    render_scene = merge_scenes(scene, extra_scene)
     initial_ref_traj = ref_traj
+
+    renderer = None
+    depth_mapper = None
+    if use_fpv:
+        from perception import DepthObstacleMapper
+        from renderer import TorchGaussianRenderer
+
+        renderer = TorchGaussianRenderer(render_scene)
+        depth_mapper = DepthObstacleMapper(renderer.cfg, obstacles_2d, bounds=bounds)
+        # Warmup CUDA kernels once so render timing reflects steady-state loop speed
+        renderer.render_numpy(np.array([start[0], start[1], float(ref_traj.theta[0])]))
+        # Vision-driven M2: runtime_obstacles starts with ONLY the known static map
+        runtime_obstacles = obstacles_2d
+    else:
+        # Legacy pure-CPU fallback when --no-fpv is explicitly requested
+        runtime_obstacles = true_world_obstacles
 
     # 4. Closed-loop control simulation
     init_theta = float(ref_traj.theta[0])
@@ -131,7 +258,8 @@ def run_simulation(
     pure_pursuit = PurePursuitTracker()
     cbf = GaussianCBFSafetyFilter(rover_cfg)
 
-    max_steps = len(ref_traj.t) + 220
+    max_steps = len(ref_traj.t) + 320 + 60 * unmapped_count
+    dist_rng = np.random.default_rng(123)
     states = []
     u_nom_list = []
     u_safe_list = []
@@ -140,15 +268,46 @@ def run_simulation(
     cte_list = []
     clr_list = []
     cbf_flags = []
+    fpv_rgb_list = []
+    fpv_depth_list = []
+    perceived_snapshots = []
 
     ctrl_time_total = 0.0
+    render_time_total = 0.0
+    perc_time_total = 0.0
     progress_idx = 0
     traj_step_offset = 0
-    replanned = False
+    replan_count = 0
+    last_replan_k = -100
+    first_detect_t: Optional[float] = None
     cbf_streak = 0
+    u_prev = (0.0, 0.0)
 
     for k in range(max_steps):
         states.append(rover.state.copy())
+
+        new_perceived = 0
+        if renderer is not None:
+            t_r0 = time.perf_counter()
+            rgb_frame, depth_frame, hit_alpha = renderer.render_numpy(rover.state)
+            render_time_total += time.perf_counter() - t_r0
+            fpv_rgb_list.append(rgb_frame)
+            fpv_depth_list.append(depth_frame)
+
+            if depth_mapper is not None:
+                t_p0 = time.perf_counter()
+                new_perceived = depth_mapper.update(rover.state, depth_frame, hit_alpha)
+                perc_time_total += time.perf_counter() - t_p0
+                if new_perceived > 0:
+                    perc_obs = depth_mapper.get_perceived_obstacles()
+                    runtime_obstacles = merge_obstacles(obstacles_2d, perc_obs)
+                    if first_detect_t is None:
+                        first_detect_t = k * dt
+                        print(
+                            f"[M2 Vision] Novel obstacle discovered from FPV depth at t={first_detect_t:.2f}s "
+                            f"({len(perc_obs.centers)} voxels)."
+                        )
+                perceived_snapshots.append(depth_mapper.get_perceived_obstacles().centers.copy())
 
         # Local-window nearest reference point to prevent jumping across loops and allow clean detours
         win_lo = max(0, progress_idx - 10)
@@ -158,6 +317,51 @@ def run_simulation(
         progress_idx = max(progress_idx, nearest_idx)
 
         cte_list.append(float(dists_win[nearest_idx - win_lo]))
+
+        # Proactive vision-triggered online replanning (uses ONLY camera-perceived obstacles)
+        if (
+            depth_mapper is not None
+            and new_perceived > 0
+            and replan_count < 25
+            and (k - last_replan_k) >= 16
+            and depth_mapper.trajectory_blocked(ref_traj.x, ref_traj.y, nearest_idx, rover_cfg.radius, margin=0.10)
+        ):
+            perc_obs = depth_mapper.get_perceived_obstacles()
+            perc_grid, _, _ = rasterize_occupancy_grid(
+                perc_obs, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
+            )
+            occ_updated = occ_grid | perc_grid
+            try:
+                re_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_updated, xs, ys)
+                re_pruned = shortcut_path(
+                    re_astar,
+                    runtime_obstacles,
+                    robot_radius=rover_cfg.radius,
+                    safety_margin=0.16,
+                    occ_grid=occ_updated,
+                    xs=xs,
+                    ys=ys,
+                )
+                ref_traj = smooth_and_parameterize(
+                    re_pruned,
+                    dt=dt,
+                    v_max=1.15,
+                    a_max=0.95,
+                    a_lat_max=0.85,
+                    v_start=max(0.15, rover.v_act),
+                    init_heading=float(rover.state[2]),
+                )
+                progress_idx = 0
+                nearest_idx = 0
+                traj_step_offset = k
+                replan_count += 1
+                last_replan_k = k
+                print(
+                    f"[M2 Replan #{replan_count}] Vision-detected obstacle blocks path at t={k * dt:.2f}s -> replanned detour."
+                )
+            except (RuntimeError, ValueError) as exc:
+                last_replan_k = k
+                print(f"[M2 Replan Skipped] t={k * dt:.2f}s ({exc}); relying on CBF-QP.")
 
         # Time-paced target capped near actual progress so detours never lose the reference carrot
         ref_idx = min(k - traj_step_offset, len(ref_traj.t) - 1)
@@ -186,43 +390,81 @@ def run_simulation(
             raise ValueError(f"Unknown controller: {controller_name}")
 
         if use_cbf:
-            v_s, w_s, intervened, min_clr = cbf.filter(rover.state, u_nom, runtime_obstacles)
+            v_s, w_s, intervened, min_clr_known = cbf.filter(
+                rover.state, u_nom, runtime_obstacles, u_prev=u_prev
+            )
         else:
-            min_clr, _, _ = runtime_obstacles.query_clearance_and_grad(
+            min_clr_known, _, _ = runtime_obstacles.query_clearance_and_grad(
                 rover.state[:2], robot_radius=rover_cfg.radius
             )
             v_s, w_s, intervened = u_nom[0], u_nom[1], False
+
+        v_s, w_s = apply_rate_and_grip_limits(
+            (v_s, w_s),
+            u_prev,
+            dt,
+            rover_cfg,
+            emergency=(intervened and min_clr_known < 0.08),
+        )
         ctrl_time_total += time.perf_counter() - t_ctrl_start
+        u_prev = (v_s, w_s)
+
+        # Honest ground-truth clearance evaluation against ALL real obstacles (including unseen ones)
+        true_clr, _, _ = true_world_obstacles.query_clearance_and_grad(
+            rover.state[:2], robot_radius=rover_cfg.radius, search_margin=0.8
+        )
 
         u_nom_list.append(u_nom)
         u_safe_list.append((v_s, w_s))
-        clr_list.append(min_clr)
+        clr_list.append(true_clr)
         cbf_flags.append(intervened)
 
-        rover.step(v_s, w_s, dt)
+        if add_disturbance:
+            t_now = k * dt
+            dist_v = 0.06 * np.sin(1.6 * t_now) + float(dist_rng.normal(0.0, 0.03))
+            dist_w = 0.18 * np.sin(2.1 * t_now) + float(dist_rng.normal(0.0, 0.06))
+        else:
+            dist_v, dist_w = 0.0, 0.0
 
-        # Online local replanning: if CBF shields against an unmapped obstacle, replan a clean detour
+        rover.step(v_s, w_s, dt, dist_v=dist_v, dist_omega=dist_w)
+
+        # Reactive fallback replanning if CBF sustains intervention (both M2 and --no-fpv fallback)
         cbf_streak = (cbf_streak + 1) if intervened else 0
-        if use_cbf and (extra_obs is not None) and (not replanned) and cbf_streak >= 8:
-            extra_grid, _, _ = rasterize_occupancy_grid(
-                extra_obs, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
-            )
-            occ_updated = occ_grid | extra_grid
-            re_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_updated, xs, ys)
-            re_pruned = shortcut_path(re_astar, runtime_obstacles, robot_radius=rover_cfg.radius, safety_margin=0.10)
-            ref_traj = smooth_and_parameterize(
-                re_pruned,
-                dt=dt,
-                v_max=1.15,
-                a_max=0.95,
-                a_lat_max=0.85,
-                v_start=max(0.15, rover.v_act),
-                init_heading=float(rover.state[2]),
-            )
-            progress_idx = 0
-            traj_step_offset = k + 1
-            replanned = True
-            print(f"[Online Replan] Unmapped obstacle detected at t={k * dt:.2f}s -> replanned detour cleanly.")
+        if use_cbf and replan_count < 25 and (k - last_replan_k) >= 16 and cbf_streak >= 8:
+            dyn_obs = depth_mapper.get_perceived_obstacles() if depth_mapper is not None else extra_obs
+            if dyn_obs is not None and len(dyn_obs.centers) > 0:
+                extra_grid, _, _ = rasterize_occupancy_grid(
+                    dyn_obs, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
+                )
+                occ_updated = occ_grid | extra_grid
+                try:
+                    re_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_updated, xs, ys)
+                    re_pruned = shortcut_path(
+                        re_astar,
+                        runtime_obstacles,
+                        robot_radius=rover_cfg.radius,
+                        safety_margin=0.16,
+                        occ_grid=occ_updated,
+                        xs=xs,
+                        ys=ys,
+                    )
+                    ref_traj = smooth_and_parameterize(
+                        re_pruned,
+                        dt=dt,
+                        v_max=1.15,
+                        a_max=0.95,
+                        a_lat_max=0.85,
+                        v_start=max(0.15, rover.v_act),
+                        init_heading=float(rover.state[2]),
+                    )
+                    progress_idx = 0
+                    traj_step_offset = k + 1
+                    replan_count += 1
+                    last_replan_k = k
+                    print(f"[Online Replan #{replan_count}] CBF-triggered detour at t={k * dt:.2f}s.")
+                except (RuntimeError, ValueError) as exc:
+                    last_replan_k = k
+                    print(f"[Online Replan Skipped] t={k * dt:.2f}s ({exc}); relying on CBF-QP.")
 
         if target_idx == len(ref_traj.t) - 1 and dist_goal < 0.06 and abs(rover.v_act) < 0.08:
             break
@@ -248,13 +490,15 @@ def run_simulation(
         cbf_intervened=cbf_arr,
     )
 
+    final_perceived = depth_mapper.get_perceived_obstacles() if depth_mapper is not None else None
     out_png = render_dashboard(
         scene=scene,
         obstacles=obstacles_2d,
         extra_obstacles=extra_obs,
         astar_path=astar_path,
         ref_traj=initial_ref_traj,
-        replanned_traj=ref_traj if replanned else None,
+        replanned_traj=ref_traj if replan_count > 0 else None,
+        perceived_obstacles=final_perceived,
         log=log,
         rover_radius=rover_cfg.radius,
         bounds=bounds,
@@ -262,6 +506,19 @@ def run_simulation(
         save_path=Path("outputs") / "simulation_summary.png",
         show=show,
     )
+
+    fpv_rgb_arr = np.asarray(fpv_rgb_list, dtype=np.float32) if fpv_rgb_list else None
+    fpv_depth_arr = np.asarray(fpv_depth_list, dtype=np.float32) if fpv_depth_list else None
+
+    fpv_png = None
+    if fpv_rgb_arr is not None and fpv_depth_arr is not None:
+        fpv_png = render_fpv_keyframes(
+            fpv_rgb=fpv_rgb_arr,
+            fpv_depth=fpv_depth_arr,
+            log=log,
+            save_path=Path("outputs") / "fpv_keyframes.png",
+            show=show,
+        )
 
     gif_path = None
     if make_gif:
@@ -273,20 +530,39 @@ def run_simulation(
             rover_radius=rover_cfg.radius,
             bounds=bounds,
             save_path=Path("outputs") / "rover_3dgs_nav.gif",
+            fpv_rgb=fpv_rgb_arr,
+            fpv_depth=fpv_depth_arr,
+            perceived_snapshots=perceived_snapshots if depth_mapper is not None else None,
+            fov_deg=renderer.cfg.fov_x_deg if renderer is not None else 78.0,
+            sense_range=depth_mapper.cfg.max_range if depth_mapper is not None else 2.65,
         )
 
     final_dist = float(np.hypot(states_arr[-1, 0] - goal[0], states_arr[-1, 1] - goal[1]))
     avg_ctrl_ms = (ctrl_time_total / n_steps) * 1000.0
+    path_len = float(np.sum(np.hypot(np.diff(states_arr[:, 0]), np.diff(states_arr[:, 1]))))
+    max_alat = float(np.max(np.abs(u_safe_arr[:, 0] * u_safe_arr[:, 1])))
     print("=== 3DGS 2D Rover Planning & Control Summary ===")
-    print(f"Total 3D Gaussians   : {len(scene.means)} -> Active 2D obstacles: {len(obstacles_2d.centers)}")
-    print(f"Controller / CBF     : {controller_name.upper()} | CBF-QP={'ON' if use_cbf else 'OFF'}")
-    print(f"Planning Time        : {plan_ms:.2f} ms (A* + shortcut + CubicSpline + velocity profile)")
+    print(f"Scene / Gaussians    : {scene_name if not ply_path else Path(ply_path).name} ({len(scene.means)} -> {len(obstacles_2d.centers)} 2D obs)")
+    print(f"Controller / Modes   : {controller_name.upper()} | CBF-QP={'ON' if use_cbf else 'OFF'} | Disturbance={'ON' if add_disturbance else 'OFF'}")
+    print(f"Planning Time        : {plan_ms:.2f} ms (Path length: {path_len:.2f} m)")
     print(f"Avg Control Step     : {avg_ctrl_ms:.3f} ms ({1000.0 / max(avg_ctrl_ms, 1e-6):.0f} Hz)")
+    if renderer is not None:
+        avg_ren_ms = (render_time_total / n_steps) * 1000.0
+        avg_perc_ms = (perc_time_total / n_steps) * 1000.0
+        n_perc = len(final_perceived.centers) if final_perceived is not None else 0
+        print(
+            f"Avg FPV Render Step  : {avg_ren_ms:.3f} ms ({1000.0 / max(avg_ren_ms, 1e-6):.0f} FPS on {renderer.device})"
+        )
+        print(
+            f"M2 Depth Perception  : {avg_perc_ms:.3f} ms/step | Perceived Voxels: {n_perc} | Replans: {replan_count}"
+        )
     print(f"Mean / Max CTE       : {np.mean(cte_arr):.4f} m / {np.max(cte_arr):.4f} m")
-    print(f"Min Obstacle Clear   : {np.min(clr_arr):.4f} m")
+    print(f"Min Obstacle Clear   : {np.min(clr_arr):.4f} m | Max |a_lat|: {max_alat:.2f} m/s^2")
     print(f"Final Goal Error     : {final_dist:.4f} m")
     print(f"CBF Interventions    : {int(np.sum(cbf_arr))} / {n_steps} steps")
     print(f"Saved Dashboard      : {out_png.resolve()}")
+    if fpv_png is not None:
+        print(f"Saved FPV Keyframes  : {fpv_png.resolve()}")
     if gif_path is not None:
         print(f"Saved Animation      : {gif_path.resolve()}")
 
@@ -296,6 +572,13 @@ def run_simulation(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="2D Ground Rover Navigation in a 3DGS Scene")
     parser.add_argument("--ply", type=str, default=None, help="Optional path to a 3DGS .ply file")
+    parser.add_argument(
+        "--scene",
+        type=str,
+        default="warehouse",
+        choices=["warehouse", "courtyard"],
+        help="Built-in synthetic 3DGS test scene",
+    )
     parser.add_argument(
         "--controller",
         type=str,
@@ -307,13 +590,31 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--unmapped-obstacle",
         action="store_true",
-        help="Place an unmapped Gaussian obstacle on the path to test reactive CBF avoidance",
+        help="Place 1 unmapped Gaussian obstacle on the path (shorthand for --unmapped-count 1)",
+    )
+    parser.add_argument(
+        "--unmapped-count",
+        type=int,
+        default=0,
+        help="Number of random unmapped obstacles to place along the planned route (e.g. 3)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=7,
+        help="Random seed for unmapped obstacle placement",
     )
     parser.add_argument(
         "--init-offset",
         action="store_true",
         help="Start rover with initial lateral and heading error",
     )
+    parser.add_argument(
+        "--disturbance",
+        action="store_true",
+        help="Inject continuous wheel-slip and yaw-rate disturbances into rover dynamics",
+    )
+    parser.add_argument("--no-fpv", action="store_true", help="Disable PyTorch 3DGS first-person rendering")
     parser.add_argument("--animate", action="store_true", help="Save animated GIF (requires Pillow)")
     parser.add_argument("--show", action="store_true", help="Display interactive Matplotlib window")
     return parser.parse_args()
@@ -321,12 +622,17 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
+    n_unmapped = args.unmapped_count if args.unmapped_count > 0 else (1 if args.unmapped_obstacle else 0)
     run_simulation(
         ply_path=args.ply,
+        scene_name=args.scene,
         controller_name=args.controller,
         use_cbf=not args.no_cbf,
-        add_unmapped_obstacle=args.unmapped_obstacle,
+        unmapped_count=n_unmapped,
+        unmapped_seed=args.seed,
         init_offset=args.init_offset,
+        add_disturbance=args.disturbance,
+        use_fpv=not args.no_fpv,
         make_gif=args.animate,
         show=args.show,
     )

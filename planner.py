@@ -160,12 +160,35 @@ def _segment_is_safe(
     return obstacles.segment_has_clearance(p0, p1, robot_radius=robot_radius, min_margin=margin, step=step)
 
 
+def _segment_hits_grid(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    occ_grid: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    step: float = 0.08,
+) -> bool:
+    """Fast O(L/step) discrete occupancy pre-check to reject wall-crossing lines instantly."""
+    seg_len = float(np.linalg.norm(p1 - p0))
+    n_checks = max(2, int(np.ceil(seg_len / step)) + 1)
+    alphas = np.linspace(0.0, 1.0, n_checks)
+    qx = p0[0] + alphas * (p1[0] - p0[0])
+    qy = p0[1] + alphas * (p1[1] - p0[1])
+    res = float(xs[1] - xs[0])
+    cols = np.clip(np.round((qx - xs[0]) / res).astype(np.int64), 0, len(xs) - 1)
+    rows = np.clip(np.round((qy - ys[0]) / res).astype(np.int64), 0, len(ys) - 1)
+    return bool(np.any(occ_grid[rows, cols]))
+
+
 def shortcut_path(
     waypoints: np.ndarray,
     obstacles: ObstacleEllipses2D,
     robot_radius: float,
     safety_margin: float = 0.12,
     max_segment_len: float = 0.85,
+    occ_grid: Optional[np.ndarray] = None,
+    xs: Optional[np.ndarray] = None,
+    ys: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Greedily prune redundant A* waypoints while keeping spline anchors dense enough."""
     if len(waypoints) <= 2:
@@ -176,7 +199,11 @@ def shortcut_path(
     n = len(waypoints)
     while i < n - 1:
         next_idx = i + 1
-        for j in range(n - 1, i + 1, -1):
+        j_hi = min(n - 1, i + 65)
+        for j in range(j_hi, i + 1, -1):
+            if occ_grid is not None and xs is not None and ys is not None:
+                if _segment_hits_grid(waypoints[i], waypoints[j], occ_grid, xs, ys):
+                    continue
             if _segment_is_safe(waypoints[i], waypoints[j], obstacles, robot_radius, safety_margin):
                 next_idx = j
                 break
