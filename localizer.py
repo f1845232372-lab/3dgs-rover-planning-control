@@ -97,8 +97,9 @@ class SplatLocConfig:
     loc_z_far: float = 7.5          # Localizer frustum far plane (cuts distant splat cost ~2x)
     loc_chunk_size: int = 512       # Larger chunk on small 48x36 grid cuts kernel launches
     max_depth_grad: float = 0.30    # Mask out sharp occlusion edges (median vs expected)
-    max_corr_xy: float = 0.28       # Per-update trust-region clamp on translation (m)
-    max_corr_yaw: float = 0.25      # Per-update trust-region clamp on yaw (rad)
+    occluder_depth_thresh: float = 0.50  # Drop foreground dynamic/unmapped occluders (>0.5m closer than static map)
+    max_corr_xy: float = 0.10       # Per-update trust-region clamp on translation (m)
+    max_corr_yaw: float = 0.10      # Per-update trust-region clamp on yaw (rad)
     min_valid_pixels: int = 90      # Skip update if view is mostly sky/occluded
 
 
@@ -238,6 +239,20 @@ class SplatLocLocalizer:
 
         prior_xy = torch.tensor(est_state[:2], dtype=torch.float32, device=self.device)
         prior_yaw = torch.tensor(float(est_state[2]), dtype=torch.float32, device=self.device)
+
+        # Dynamic-SLAM foreground occluder rejection: mask out pixels that sit much closer
+        # than the known static 3DGS map (e.g. moving AGVs or unmapped foreground crates)
+        with torch.no_grad():
+            init_pose_t = torch.stack([prior_xy[0], prior_xy[1], prior_yaw])
+            _, init_pred_dep, init_pred_alp = self.renderer.render(init_pose_t, use_median_depth=False)
+            inlier_static = (init_pred_alp < self.cfg.min_alpha) | (
+                (obs_dep >= init_pred_dep - self.cfg.occluder_depth_thresh)
+                & (torch.abs(obs_dep - init_pred_dep) <= 0.85)
+            )
+            mask_rgb = mask_rgb & inlier_static
+            mask_dep = mask_dep & inlier_static
+            if int(mask_dep.sum().item()) < self.cfg.min_valid_pixels:
+                return est_state.copy(), False, float("inf"), float("inf")
 
         pose_xy = prior_xy.clone().detach().requires_grad_(True)
         pose_yaw = prior_yaw.clone().detach().requires_grad_(True)

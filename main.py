@@ -38,6 +38,7 @@ def build_unmapped_obstacles_along_path(
     robot_radius: float,
     count: int = 1,
     seed: int = 7,
+    dyn_manager=None,
 ) -> Tuple[GaussianScene, ObstacleEllipses2D]:
     """Place `count` striped unmapped warning crates along open stretches of the planned route.
 
@@ -64,6 +65,20 @@ def build_unmapped_obstacles_along_path(
             # Keep spaced from previously placed unmapped obstacles
             if chosen_xy and min(float(np.linalg.norm(pt - c)) for c in chosen_xy) < 2.2:
                 continue
+            # Keep unmapped static crates clear of moving AGV patrol rails
+            if dyn_manager is not None and dyn_manager.count > 0:
+                too_close_rail = False
+                for sp in dyn_manager.specs:
+                    pa = np.asarray(sp.p_start, dtype=np.float64)
+                    pb = np.asarray(sp.p_end, dtype=np.float64)
+                    ab = pb - pa
+                    ab2 = float(np.dot(ab, ab))
+                    t_proj = float(np.clip(np.dot(pt - pa, ab) / max(ab2, 1e-8), 0.0, 1.0))
+                    if float(np.linalg.norm(pt - (pa + t_proj * ab))) < 0.95:
+                        too_close_rail = True
+                        break
+                if too_close_rail:
+                    continue
             candidates.append((clr, idx, pt))
 
         if not candidates:
@@ -222,18 +237,6 @@ def run_simulation(
     ref_traj = smooth_and_parameterize(pruned_path, dt=dt, v_max=1.15, a_max=0.95, a_lat_max=0.85)
     plan_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Optional unmapped obstacle(s): exist in true physical world & 3DGS camera view,
-    # NEVER given to the planner/CBF in advance when FPV vision perception (M2) is active!
-    if unmapped_count > 0:
-        extra_scene, extra_obs = build_unmapped_obstacles_along_path(
-            ref_traj.x, ref_traj.y, obstacles_2d, rover_cfg.radius, count=unmapped_count, seed=unmapped_seed
-        )
-    else:
-        extra_scene, extra_obs = None, None
-    true_world_obstacles = merge_obstacles(obstacles_2d, extra_obs)
-    render_scene = merge_scenes(scene, extra_scene)
-    initial_ref_traj = ref_traj
-
     dyn_manager = None
     if dynamic_obstacles:
         from dynamic_obstacles import create_courtyard_moving_obstacles, create_warehouse_moving_obstacles
@@ -244,6 +247,24 @@ def run_simulation(
             else create_courtyard_moving_obstacles()
         )
         print(f"[V3 Dynamic] Spawned {dyn_manager.count} moving 4D Gaussian obstacles.")
+
+    # Optional unmapped obstacle(s): exist in true physical world & 3DGS camera view,
+    # NEVER given to the planner/CBF in advance when FPV vision perception (M2) is active!
+    if unmapped_count > 0:
+        extra_scene, extra_obs = build_unmapped_obstacles_along_path(
+            ref_traj.x,
+            ref_traj.y,
+            obstacles_2d,
+            rover_cfg.radius,
+            count=unmapped_count,
+            seed=unmapped_seed,
+            dyn_manager=dyn_manager,
+        )
+    else:
+        extra_scene, extra_obs = None, None
+    true_world_obstacles = merge_obstacles(obstacles_2d, extra_obs)
+    render_scene = merge_scenes(scene, extra_scene)
+    initial_ref_traj = ref_traj
 
     if use_splat_loc and not odom_drift:
         odom_drift = True
@@ -450,6 +471,8 @@ def run_simulation(
                 traj_step_offset = k
                 replan_count += 1
                 last_replan_k = k
+                if mppi is not None:
+                    mppi.reset()
                 print(
                     f"[M2 Replan #{replan_count}] Vision-detected obstacle blocks path at t={k * dt:.2f}s -> replanned detour."
                 )
@@ -544,10 +567,10 @@ def run_simulation(
         # Reactive fallback replanning if CBF sustains intervention (both M2 and --no-fpv fallback)
         cbf_streak = (cbf_streak + 1) if intervened else 0
         if use_cbf and replan_count < 25 and (k - last_replan_k) >= 16 and cbf_streak >= 8:
-            dyn_obs = depth_mapper.get_perceived_obstacles() if depth_mapper is not None else extra_obs
-            if dyn_obs is not None and len(dyn_obs.centers) > 0:
+            perc_fallback_obs = depth_mapper.get_perceived_obstacles() if depth_mapper is not None else extra_obs
+            if perc_fallback_obs is not None and len(perc_fallback_obs.centers) > 0:
                 extra_grid, _, _ = rasterize_occupancy_grid(
-                    dyn_obs, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
+                    perc_fallback_obs, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
                 )
                 occ_updated = occ_grid | extra_grid
                 try:
@@ -574,6 +597,8 @@ def run_simulation(
                     traj_step_offset = k + 1
                     replan_count += 1
                     last_replan_k = k
+                    if mppi is not None:
+                        mppi.reset()
                     print(f"[Online Replan #{replan_count}] CBF-triggered detour at t={k * dt:.2f}s.")
                 except (RuntimeError, ValueError) as exc:
                     last_replan_k = k
