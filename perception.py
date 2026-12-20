@@ -94,6 +94,7 @@ class DepthObstacleMapper:
         pose_xyyaw: np.ndarray,
         depth_frame: np.ndarray,
         hit_alpha: np.ndarray,
+        exclude_circles: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     ) -> int:
         """Process one FPV depth frame and return the count of newly confirmed obstacle cells."""
         s = self.cfg.pixel_stride
@@ -148,6 +149,16 @@ class DepthObstacleMapper:
         if not np.any(in_band):
             return 0
         pts_xy = p_world[in_band, :2]
+
+        # Optionally exclude depth returns belonging to tracked moving dynamic obstacles
+        if exclude_circles is not None and len(exclude_circles[0]) > 0:
+            ex_c, ex_r = exclude_circles
+            diff = pts_xy[:, None, :] - ex_c[None, :, :]
+            d_ex = np.hypot(diff[:, :, 0], diff[:, :, 1])
+            keep_static = np.all(d_ex > (ex_r[None, :] + 0.28), axis=1)
+            pts_xy = pts_xy[keep_static]
+            if len(pts_xy) == 0:
+                return 0
 
         # 4. O(1) novelty check against known static obstacle distance field
         x_min, x_max, y_min, y_max = self.bounds

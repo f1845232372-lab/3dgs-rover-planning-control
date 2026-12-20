@@ -33,6 +33,10 @@ class SimulationLog:
     cte: np.ndarray             # (T,) cross-track / position error to nearest ref (m)
     clearance: np.ndarray       # (T,) min Euclidean clearance to 3DGS obstacles (m)
     cbf_intervened: np.ndarray  # (T,) bool
+    est_states: Optional[np.ndarray] = None       # (T, 3) estimated pose fed to controller
+    raw_odom_states: Optional[np.ndarray] = None  # (T, 3) pure uncorrected wheel odometry
+    loc_pos_err: Optional[np.ndarray] = None      # (T,) localization ATE ||est - true|| (m)
+    raw_odom_err: Optional[np.ndarray] = None     # (T,) raw odometry drift ||raw - true|| (m)
 
 
 def _draw_2d_gaussians(
@@ -86,6 +90,7 @@ def render_dashboard(
     save_path: str | Path,
     replanned_traj: Optional[ReferenceTrajectory] = None,
     perceived_obstacles: Optional[ObstacleEllipses2D] = None,
+    dyn_manager=None,
     show: bool = False,
 ) -> Path:
     """Create a 2x2 dashboard showing 3DGS scene, 2D plan/control, CTE/clearance, and commands."""
@@ -144,12 +149,46 @@ def render_dashboard(
             zorder=6,
             label="Depth perceived",
         )
+    if dyn_manager is not None and dyn_manager.count > 0:
+        for i, sp in enumerate(dyn_manager.specs):
+            ax2d.plot(
+                [sp.p_start[0], sp.p_end[0]],
+                [sp.p_start[1], sp.p_end[1]],
+                "-.",
+                color=sp.color,
+                linewidth=2.0,
+                alpha=0.80,
+                zorder=4,
+                label="Moving AGV patrol" if i == 0 else None,
+            )
+            p_mid, _ = sp.state_at(0.0)
+            agv_c = Circle(
+                (float(p_mid[0]), float(p_mid[1])),
+                radius=sp.radius,
+                facecolor=sp.color,
+                edgecolor="#222222",
+                linewidth=1.1,
+                alpha=0.55,
+                zorder=5,
+            )
+            ax2d.add_patch(agv_c)
 
     ax2d.plot(astar_path[:, 0], astar_path[:, 1], "--", color="#666666", linewidth=1.2, alpha=0.8, label="A* raw path", zorder=3)
     ax2d.plot(ref_traj.x, ref_traj.y, "-" if replanned_traj is None else ":", color="#1F77B4", linewidth=3.6 if replanned_traj is None else 2.2, alpha=0.45 if replanned_traj is None else 0.75, label="Initial ref", zorder=4)
     if replanned_traj is not None:
         ax2d.plot(replanned_traj.x, replanned_traj.y, "-", color="#1F77B4", linewidth=3.4, alpha=0.45, label="Replanned detour", zorder=4)
     ax2d.plot(log.states[:, 0], log.states[:, 1], "-", color="#D62728", linewidth=1.7, label="Rover actual", zorder=5)
+    if log.raw_odom_states is not None:
+        ax2d.plot(
+            log.raw_odom_states[:, 0],
+            log.raw_odom_states[:, 1],
+            "--",
+            color="#9467BD",
+            linewidth=1.2,
+            alpha=0.72,
+            label="Raw odom (drifted)",
+            zorder=4,
+        )
 
     # Highlight segments where CBF safety filter intervened
     if np.any(log.cbf_intervened):
@@ -197,23 +236,45 @@ def render_dashboard(
     ax_err = fig.add_subplot(2, 2, 3)
     ax_err.plot(log.t, log.cte, color="#1F77B4", linewidth=1.8, label="Tracking Error (m)")
     ax_err.plot(log.t, log.clearance, color="#2CA02C", linewidth=1.8, label="Min Obstacle Clearance (m)")
+    if log.loc_pos_err is not None:
+        ax_err.plot(log.t, log.loc_pos_err, color="#E31A8C", linewidth=1.6, label="Loc ATE (est vs true)")
+    if log.raw_odom_err is not None and log.loc_pos_err is not None:
+        if float(np.max(np.abs(log.raw_odom_err - log.loc_pos_err))) > 0.05:
+            ax_err.plot(
+                log.t,
+                log.raw_odom_err,
+                "--",
+                color="#9467BD",
+                linewidth=1.2,
+                alpha=0.75,
+                label="Raw Odom Drift (no loc)",
+            )
     ax_err.axhline(0.10, color="#FF8C00", linestyle=":", linewidth=1.1, alpha=0.85, label="Tight Margin (0.10 m)")
     ax_err.axhline(0.0, color="#D62728", linestyle="--", linewidth=1.2, label="Collision Boundary (0 m)")
     ax_err.fill_between(log.t, 0.0, log.clearance, where=log.clearance > 0, color="#2CA02C", alpha=0.08)
+    ax_err.fill_between(log.t, log.clearance, 0.0, where=log.clearance < 0, color="#D62728", alpha=0.18)
 
     a_lat = log.u_safe[:, 0] * log.u_safe[:, 1]
-    stats_txt = (
-        f"Mean/Max CTE: {np.mean(log.cte):.3f} / {np.max(log.cte):.3f} m\n"
-        f"Min Clearance: {np.min(log.clearance):.3f} m\n"
-        f"Max |a_lat|: {np.max(np.abs(a_lat)):.2f} m/s^2\n"
-        f"CBF Active: {int(np.sum(log.cbf_intervened))} / {len(log.t)} steps"
+    stats_lines = [
+        f"Mean/Max CTE: {np.mean(log.cte):.3f} / {np.max(log.cte):.3f} m",
+        f"Min Clearance: {np.min(log.clearance):.3f} m",
+        f"Max |a_lat|: {np.max(np.abs(a_lat)):.2f} m/s^2",
+        f"CBF Active: {int(np.sum(log.cbf_intervened))} / {len(log.t)} steps",
+    ]
+    if log.loc_pos_err is not None:
+        stats_lines.append(f"Mean/Max ATE: {np.mean(log.loc_pos_err):.3f} / {np.max(log.loc_pos_err):.3f} m")
+    stats_txt = "\n".join(stats_lines)
+    has_raw_drift = (
+        log.raw_odom_err is not None
+        and log.loc_pos_err is not None
+        and float(np.max(np.abs(log.raw_odom_err - log.loc_pos_err))) > 0.05
     )
     ax_err.text(
-        0.98,
+        0.52 if has_raw_drift else 0.98,
         0.96,
         stats_txt,
         transform=ax_err.transAxes,
-        ha="right",
+        ha="center" if has_raw_drift else "right",
         va="top",
         fontsize=7.8,
         bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#CCCCCC", alpha=0.90),
@@ -324,6 +385,9 @@ def save_animation_gif(
     fpv_depth: Optional[np.ndarray] = None,
     max_depth_vis: float = 6.5,
     perceived_snapshots: Optional[list] = None,
+    dyn_snapshots: Optional[list] = None,
+    dyn_colors: Optional[list] = None,
+    mppi_pred_snapshots: Optional[list] = None,
     fov_deg: float = 78.0,
     sense_range: float = 2.65,
 ) -> Path:
@@ -368,10 +432,32 @@ def save_animation_gif(
         ax.add_patch(fov_poly)
 
     perc_scatter = ax.scatter([], [], color="#00C8FF", edgecolors="#004E66", linewidths=0.5, s=26, zorder=6, label="Depth perceived")
+    mppi_line, = ax.plot([], [], "-", color="#00B84C", linewidth=2.4, alpha=0.85, label="MPPI Lookahead", zorder=7)
     trail_line, = ax.plot([], [], "-", color="#D62728", linewidth=2.2, label="Rover Path", zorder=7)
     rover_body = Circle((log.states[0, 0], log.states[0, 1]), radius=rover_radius, facecolor="#FFD5D5", edgecolor="#D62728", linewidth=1.8, zorder=8)
     ax.add_patch(rover_body)
     heading_line, = ax.plot([], [], "-", color="#8B0000", linewidth=2.2, zorder=9)
+
+    dyn_circles = []
+    dyn_vel_lines = []
+    if dyn_snapshots is not None and len(dyn_snapshots) > 0:
+        c0, v0, r0 = dyn_snapshots[0]
+        for mi in range(len(c0)):
+            col = dyn_colors[mi] if dyn_colors and mi < len(dyn_colors) else "#00B4D8"
+            dc = Circle(
+                (float(c0[mi, 0]), float(c0[mi, 1])),
+                radius=float(r0[mi]),
+                facecolor=col,
+                edgecolor="#111111",
+                linewidth=1.3,
+                alpha=0.85,
+                zorder=8,
+            )
+            ax.add_patch(dc)
+            dyn_circles.append(dc)
+            vl, = ax.plot([], [], "-", color="#111111", linewidth=1.6, zorder=9)
+            dyn_vel_lines.append(vl)
+
     info_text = ax.text(0.02, 0.96, "", transform=ax.transAxes, va="top", fontsize=9, bbox=dict(boxstyle="round", fc="white", alpha=0.85))
 
     ax.set_xlim(bounds[0], bounds[1])
@@ -407,10 +493,22 @@ def save_animation_gif(
         info_text.set_text(
             f"t = {log.t[frame_idx]:.2f}s | v = {log.u_safe[frame_idx, 0]:.2f} m/s | clr = {log.clearance[frame_idx]:.2f} m{cbf_tag}"
         )
-        artists = [trail_line, rover_body, heading_line, info_text, perc_scatter]
+        artists = [trail_line, rover_body, heading_line, info_text, perc_scatter, mppi_line]
         if fov_poly is not None:
             fov_poly.set_xy(_fov_verts(x, y, th))
             artists.append(fov_poly)
+        if mppi_pred_snapshots is not None and frame_idx < len(mppi_pred_snapshots):
+            pred = mppi_pred_snapshots[frame_idx]
+            if pred is not None and len(pred) > 0:
+                mppi_line.set_data(pred[:, 0], pred[:, 1])
+        if dyn_snapshots is not None and frame_idx < len(dyn_snapshots):
+            dc_pos, dc_vel, _ = dyn_snapshots[frame_idx]
+            for mi, dc in enumerate(dyn_circles):
+                px, py = float(dc_pos[mi, 0]), float(dc_pos[mi, 1])
+                vx, vy = float(dc_vel[mi, 0]), float(dc_vel[mi, 1])
+                dc.center = (px, py)
+                dyn_vel_lines[mi].set_data([px, px + 0.6 * vx], [py, py + 0.6 * vy])
+                artists.extend([dc, dyn_vel_lines[mi]])
         if perceived_snapshots is not None and frame_idx < len(perceived_snapshots):
             pts = perceived_snapshots[frame_idx]
             if len(pts) > 0:

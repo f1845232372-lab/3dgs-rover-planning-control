@@ -204,6 +204,7 @@ class GaussianCBFSafetyFilter:
         u_nom: Tuple[float, float],
         obstacles: ObstacleEllipses2D,
         u_prev: Optional[Tuple[float, float]] = None,
+        dyn_obs: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
     ) -> Tuple[float, float, bool, float]:
         """Project nominal command `[v_nom, omega_nom]` onto the CBF-safe control set.
 
@@ -227,60 +228,91 @@ class GaussianCBFSafetyFilter:
         c, s = np.cos(th), np.sin(th)
         heading = np.array([c, s], dtype=np.float64)
         p_front = p_axle + self.l_cbf * heading
-        if len(obstacles.centers) == 0 or obstacles.kdtree is None:
-            return float(u0[0]), float(u0[1]), False, min_axle_clr
-
-        max_bound = float(np.max(obstacles.bound_radii))
-        candidates = obstacles.kdtree.query_ball_point(
-            p_front, r=max_bound + self.eff_radius + self.activation_dist
-        )
-        if not candidates:
-            return float(u0[0]), float(u0[1]), False, min_axle_clr
-
-        idx_arr = np.asarray(candidates, dtype=np.int64)
-        dists_f, grads_f = obstacles.batch_distance_and_grad(p_front, idx_arr)
-        h_front = dists_f - self.eff_radius
-
-        active = h_front < self.activation_dist
-        if not np.any(active):
-            return float(u0[0]), float(u0[1]), False, min_axle_clr
-
-        act_idx = idx_arr[active]
-        h_act_f = h_front[active]
-        g_act_f = grads_f[active]
-        if len(h_act_f) > 10:
-            order = np.argsort(h_act_f)[:10]
-            act_idx = act_idx[order]
-            h_act_f = h_act_f[order]
-            g_act_f = g_act_f[order]
-
-        # Also enforce axle center clearance so rear of chassis never clips while turning
-        dists_a, grads_a = obstacles.batch_distance_and_grad(p_axle, act_idx)
-        h_act_a = dists_a - self.eff_radius
-
         J = np.array([[c, -self.l_cbf * s], [s, self.l_cbf * c]], dtype=np.float64)
-        A_front = g_act_f @ J
-        b_front = self.gamma * h_act_f
 
-        A_axle = np.column_stack([grads_a @ heading, np.zeros(len(act_idx))])
-        b_axle = self.gamma * h_act_a
+        A_rows = []
+        b_rows = []
+        closest_h = float("inf")
+        closest_n = None
 
-        A_ub = np.vstack([A_front, A_axle])
-        b_ub = np.concatenate([b_front, b_axle])
+        if len(obstacles.centers) > 0 and obstacles.kdtree is not None:
+            max_bound = float(np.max(obstacles.bound_radii))
+            candidates = obstacles.kdtree.query_ball_point(
+                p_front, r=max_bound + self.eff_radius + self.activation_dist
+            )
+            if candidates:
+                idx_arr = np.asarray(candidates, dtype=np.int64)
+                dists_f, grads_f = obstacles.batch_distance_and_grad(p_front, idx_arr)
+                h_front = dists_f - self.eff_radius
+
+                active = h_front < self.activation_dist
+                if np.any(active):
+                    act_idx = idx_arr[active]
+                    h_act_f = h_front[active]
+                    g_act_f = grads_f[active]
+                    if len(h_act_f) > 10:
+                        order = np.argsort(h_act_f)[:10]
+                        act_idx = act_idx[order]
+                        h_act_f = h_act_f[order]
+                        g_act_f = g_act_f[order]
+
+                    # Also enforce axle center clearance so rear of chassis never clips while turning
+                    dists_a, grads_a = obstacles.batch_distance_and_grad(p_axle, act_idx)
+                    h_act_a = dists_a - self.eff_radius
+
+                    A_rows.append(g_act_f @ J)
+                    b_rows.append(self.gamma * h_act_f)
+                    A_rows.append(np.column_stack([grads_a @ heading, np.zeros(len(act_idx))]))
+                    b_rows.append(self.gamma * h_act_a)
+
+                    c_i = int(np.argmin(h_act_f))
+                    if float(h_act_f[c_i]) < closest_h:
+                        closest_h = float(h_act_f[c_i])
+                        closest_n = g_act_f[c_i]
+
+        # Velocity-aware dynamic CBF constraints: h_dot = g . v_robot - g . v_obs >= -gamma * h
+        if dyn_obs is not None and len(dyn_obs[0]) > 0:
+            d_centers, d_vels, d_radii = dyn_obs
+            for m in range(len(d_centers)):
+                diff_a = p_axle - d_centers[m]
+                dist_a = float(np.linalg.norm(diff_a))
+                clr_dyn_a = dist_a - (self.cfg.radius + float(d_radii[m]))
+                if clr_dyn_a < min_axle_clr:
+                    min_axle_clr = clr_dyn_a
+
+                diff_f = p_front - d_centers[m]
+                dist_f = float(np.linalg.norm(diff_f))
+                h_df = dist_f - (self.eff_radius + float(d_radii[m]))
+                if h_df < self.activation_dist + 0.35:
+                    g_f = diff_f / max(dist_f, 1e-6)
+                    g_a = diff_a / max(dist_a, 1e-6)
+                    h_da = dist_a - (self.eff_radius + float(d_radii[m]))
+                    A_rows.append((g_f @ J).reshape(1, 2))
+                    b_rows.append(np.array([self.gamma * h_df - float(np.dot(g_f, d_vels[m]))]))
+                    A_rows.append(np.array([[float(np.dot(g_a, heading)), 0.0]]))
+                    b_rows.append(np.array([self.gamma * h_da - float(np.dot(g_a, d_vels[m]))]))
+                    if h_df < closest_h:
+                        closest_h = float(h_df)
+                        closest_n = g_f
+
+        if not A_rows:
+            return float(u0[0]), float(u0[1]), False, min_axle_clr
+
+        A_ub = np.vstack(A_rows)
+        b_ub = np.concatenate(b_rows)
 
         # Fast-path: if nominal control already satisfies all CBF constraints, skip QP
         if np.all(A_ub @ u0 + b_ub >= -1e-6):
             return float(u0[0]), float(u0[1]), False, min_axle_clr
 
         # Break head-on symmetry so reactive CBF steers smoothly around unmapped obstacles
-        closest = int(np.argmin(h_act_f))
-        n_closest = g_act_f[closest]
-        head_on = float(np.dot(n_closest, heading))
         u_pref = u0.copy()
-        if head_on < -0.35 and h_act_f[closest] < 0.28:
-            cross_z = heading[0] * n_closest[1] - heading[1] * n_closest[0]
-            steer_dir = 1.0 if cross_z >= 0.0 else -1.0
-            u_pref[1] = float(np.clip(u0[1] + 1.4 * steer_dir, -self.cfg.omega_max, self.cfg.omega_max))
+        if closest_n is not None and closest_h < 0.28:
+            head_on = float(np.dot(closest_n, heading))
+            if head_on < -0.35:
+                cross_z = heading[0] * closest_n[1] - heading[1] * closest_n[0]
+                steer_dir = 1.0 if cross_z >= 0.0 else -1.0
+                u_pref[1] = float(np.clip(u0[1] + 1.4 * steer_dir, -self.cfg.omega_max, self.cfg.omega_max))
 
         # Prefer steering smoothly around obstacles without violent single-step yaw snaps
         w_v, w_w = 3.0, 0.40

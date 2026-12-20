@@ -165,6 +165,9 @@ def run_simulation(
     unmapped_seed: int = 7,
     init_offset: bool = False,
     add_disturbance: bool = False,
+    odom_drift: bool = False,
+    use_splat_loc: bool = False,
+    dynamic_obstacles: bool = False,
     use_fpv: bool = True,
     make_gif: bool = False,
     show: bool = False,
@@ -231,8 +234,25 @@ def run_simulation(
     render_scene = merge_scenes(scene, extra_scene)
     initial_ref_traj = ref_traj
 
+    dyn_manager = None
+    if dynamic_obstacles:
+        from dynamic_obstacles import create_courtyard_moving_obstacles, create_warehouse_moving_obstacles
+
+        dyn_manager = (
+            create_warehouse_moving_obstacles()
+            if scene_name == "warehouse"
+            else create_courtyard_moving_obstacles()
+        )
+        print(f"[V3 Dynamic] Spawned {dyn_manager.count} moving 4D Gaussian obstacles.")
+
+    if use_splat_loc and not odom_drift:
+        odom_drift = True
+    if use_splat_loc and not use_fpv:
+        raise ValueError("--splat-loc requires FPV 3DGS rendering (cannot combine with --no-fpv).")
+
     renderer = None
     depth_mapper = None
+    localizer = None
     if use_fpv:
         from perception import DepthObstacleMapper
         from renderer import TorchGaussianRenderer
@@ -241,6 +261,15 @@ def run_simulation(
         depth_mapper = DepthObstacleMapper(renderer.cfg, obstacles_2d, bounds=bounds)
         # Warmup CUDA kernels once so render timing reflects steady-state loop speed
         renderer.render_numpy(np.array([start[0], start[1], float(ref_traj.theta[0])]))
+        if use_splat_loc:
+            from localizer import SplatLocLocalizer
+
+            # Splat-Loc renders strictly against the KNOWN static map (never cheats with unmapped crates)
+            localizer = SplatLocLocalizer(scene, renderer.cfg, device=str(renderer.device))
+            warmup_obs = renderer.render_numpy(np.array([start[0], start[1], float(ref_traj.theta[0])]))
+            localizer.refine_pose(np.array([start[0], start[1], float(ref_traj.theta[0])]), *warmup_obs)
+            localizer.num_updates = 0
+            localizer.num_accepted = 0
         # Vision-driven M2: runtime_obstacles starts with ONLY the known static map
         runtime_obstacles = obstacles_2d
     else:
@@ -254,27 +283,54 @@ def run_simulation(
         init_state += np.array([0.0, 0.28, -0.35], dtype=np.float64)
 
     rover = DiffDriveRover(init_state, rover_cfg)
+    odom_sim = None
+    if odom_drift:
+        from localizer import WheelOdometrySimulator
+
+        odom_sim = WheelOdometrySimulator(init_state)
+
     lqr = LQRTracker(dt=dt)
     pure_pursuit = PurePursuitTracker()
+    mppi = None
+    if controller_name == "mppi":
+        from mppi_controller import GPU_MPPIController
+
+        mppi = GPU_MPPIController(
+            rover_cfg,
+            runtime_obstacles,
+            bounds=bounds,
+            device=str(renderer.device) if renderer is not None else None,
+        )
+        # Warmup CUDA kernels once so reported control latency reflects steady-state loop speed
+        mppi.compute_control(init_state, 0.0, 0.0, ref_traj, 0, None, u_prev=(0.0, 0.0))
+        mppi.reset()
     cbf = GaussianCBFSafetyFilter(rover_cfg)
 
-    max_steps = len(ref_traj.t) + 320 + 60 * unmapped_count
+    max_steps = len(ref_traj.t) + 320 + 60 * unmapped_count + (120 if dynamic_obstacles else 0)
     dist_rng = np.random.default_rng(123)
     states = []
+    est_states_log = []
+    raw_odom_log = []
+    loc_err_log = []
+    raw_odom_err_log = []
     u_nom_list = []
     u_safe_list = []
     ref_v_log = []
     ref_w_log = []
     cte_list = []
     clr_list = []
+    dyn_clr_list = []
     cbf_flags = []
     fpv_rgb_list = []
     fpv_depth_list = []
     perceived_snapshots = []
+    dyn_snapshots = []
+    mppi_pred_snapshots = []
 
     ctrl_time_total = 0.0
     render_time_total = 0.0
     perc_time_total = 0.0
+    loc_time_total = 0.0
     progress_idx = 0
     traj_step_offset = 0
     replan_count = 0
@@ -284,39 +340,77 @@ def run_simulation(
     u_prev = (0.0, 0.0)
 
     for k in range(max_steps):
+        t_cur = k * dt
         states.append(rover.state.copy())
+        belief_state = odom_sim.state.copy() if odom_sim is not None else rover.state.copy()
+
+        dyn_obs = None
+        if dyn_manager is not None:
+            dyn_obs = dyn_manager.states_at(t_cur)
+            dyn_snapshots.append(dyn_obs)
 
         new_perceived = 0
         if renderer is not None:
+            if dyn_manager is not None:
+                renderer.set_dynamic_gaussians(*dyn_manager.gaussian_splats_at(t_cur))
             t_r0 = time.perf_counter()
             rgb_frame, depth_frame, hit_alpha = renderer.render_numpy(rover.state)
             render_time_total += time.perf_counter() - t_r0
             fpv_rgb_list.append(rgb_frame)
             fpv_depth_list.append(depth_frame)
 
+            # M3 Splat-Loc: differentiable 3DGS pose refinement against live FPV RGB + Depth
+            if localizer is not None and odom_sim is not None and k > 0 and (k % localizer.cfg.update_every == 0):
+                t_l0 = time.perf_counter()
+                refined_pose, accepted, _, _ = localizer.refine_pose(
+                    belief_state, rgb_frame, depth_frame, hit_alpha
+                )
+                loc_time_total += time.perf_counter() - t_l0
+                if accepted:
+                    odom_sim.set_state(refined_pose)
+                    belief_state = odom_sim.state.copy()
+
             if depth_mapper is not None:
                 t_p0 = time.perf_counter()
-                new_perceived = depth_mapper.update(rover.state, depth_frame, hit_alpha)
+                ex_circ = (dyn_obs[0], dyn_obs[2]) if dyn_obs is not None else None
+                new_perceived = depth_mapper.update(belief_state, depth_frame, hit_alpha, exclude_circles=ex_circ)
                 perc_time_total += time.perf_counter() - t_p0
                 if new_perceived > 0:
                     perc_obs = depth_mapper.get_perceived_obstacles()
                     runtime_obstacles = merge_obstacles(obstacles_2d, perc_obs)
+                    if mppi is not None:
+                        mppi.update_esdf(runtime_obstacles)
                     if first_detect_t is None:
-                        first_detect_t = k * dt
+                        first_detect_t = t_cur
                         print(
                             f"[M2 Vision] Novel obstacle discovered from FPV depth at t={first_detect_t:.2f}s "
                             f"({len(perc_obs.centers)} voxels)."
                         )
                 perceived_snapshots.append(depth_mapper.get_perceived_obstacles().centers.copy())
 
-        # Local-window nearest reference point to prevent jumping across loops and allow clean detours
+        if odom_sim is not None:
+            est_states_log.append(belief_state.copy())
+            raw_odom_log.append(odom_sim.raw_odom_state.copy())
+            loc_err_log.append(float(np.hypot(belief_state[0] - rover.state[0], belief_state[1] - rover.state[1])))
+            raw_odom_err_log.append(
+                float(
+                    np.hypot(
+                        odom_sim.raw_odom_state[0] - rover.state[0],
+                        odom_sim.raw_odom_state[1] - rover.state[1],
+                    )
+                )
+            )
+
+        # Local-window nearest reference point using rover's pose belief (no god's-eye cheat)
         win_lo = max(0, progress_idx - 10)
         win_hi = min(len(ref_traj.t), progress_idx + 40)
-        dists_win = np.hypot(ref_traj.x[win_lo:win_hi] - rover.state[0], ref_traj.y[win_lo:win_hi] - rover.state[1])
+        dists_win = np.hypot(ref_traj.x[win_lo:win_hi] - belief_state[0], ref_traj.y[win_lo:win_hi] - belief_state[1])
         nearest_idx = win_lo + int(np.argmin(dists_win))
         progress_idx = max(progress_idx, nearest_idx)
 
-        cte_list.append(float(dists_win[nearest_idx - win_lo]))
+        # Honest ground-truth tracking error relative to reference trajectory
+        true_dists_win = np.hypot(ref_traj.x[win_lo:win_hi] - rover.state[0], ref_traj.y[win_lo:win_hi] - rover.state[1])
+        cte_list.append(float(np.min(true_dists_win)))
 
         # Proactive vision-triggered online replanning (uses ONLY camera-perceived obstacles)
         if (
@@ -332,7 +426,7 @@ def run_simulation(
             )
             occ_updated = occ_grid | perc_grid
             try:
-                re_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_updated, xs, ys)
+                re_astar = plan_astar((float(belief_state[0]), float(belief_state[1])), goal, occ_updated, xs, ys)
                 re_pruned = shortcut_path(
                     re_astar,
                     runtime_obstacles,
@@ -349,7 +443,7 @@ def run_simulation(
                     a_max=0.95,
                     a_lat_max=0.85,
                     v_start=max(0.15, rover.v_act),
-                    init_heading=float(rover.state[2]),
+                    init_heading=float(belief_state[2]),
                 )
                 progress_idx = 0
                 nearest_idx = 0
@@ -368,8 +462,8 @@ def run_simulation(
         target_idx = min(max(ref_idx, nearest_idx), min(nearest_idx + 12, len(ref_traj.t) - 1))
         rv = float(ref_traj.v[target_idx])
         rw = float(ref_traj.omega[target_idx])
-        dist_goal = float(np.hypot(rover.state[0] - goal[0], rover.state[1] - goal[1]))
-        if target_idx == len(ref_traj.t) - 1 and dist_goal > 0.10:
+        dist_goal_belief = float(np.hypot(belief_state[0] - goal[0], belief_state[1] - goal[1]))
+        if target_idx == len(ref_traj.t) - 1 and dist_goal_belief > 0.10:
             rv = max(rv, 0.30)
         ref_v_log.append(rv)
         ref_w_log.append(rw)
@@ -377,7 +471,7 @@ def run_simulation(
         t_ctrl_start = time.perf_counter()
         if controller_name == "lqr":
             u_nom = lqr.compute_control(
-                rover.state,
+                belief_state,
                 float(ref_traj.x[target_idx]),
                 float(ref_traj.y[target_idx]),
                 float(ref_traj.theta[target_idx]),
@@ -385,17 +479,28 @@ def run_simulation(
                 rw,
             )
         elif controller_name == "pure_pursuit":
-            u_nom = pure_pursuit.compute_control(rover.state, ref_traj, nearest_idx)
+            u_nom = pure_pursuit.compute_control(belief_state, ref_traj, nearest_idx)
+        elif controller_name == "mppi" and mppi is not None:
+            u_nom = mppi.compute_control(
+                belief_state,
+                rover.v_act,
+                rover.omega_act,
+                ref_traj,
+                target_idx,
+                dyn_obs=dyn_obs,
+                u_prev=u_prev,
+            )
+            mppi_pred_snapshots.append(mppi.last_pred_xy.copy() if mppi.last_pred_xy is not None else None)
         else:
             raise ValueError(f"Unknown controller: {controller_name}")
 
         if use_cbf:
             v_s, w_s, intervened, min_clr_known = cbf.filter(
-                rover.state, u_nom, runtime_obstacles, u_prev=u_prev
+                belief_state, u_nom, runtime_obstacles, u_prev=u_prev, dyn_obs=dyn_obs
             )
         else:
             min_clr_known, _, _ = runtime_obstacles.query_clearance_and_grad(
-                rover.state[:2], robot_radius=rover_cfg.radius
+                belief_state[:2], robot_radius=rover_cfg.radius
             )
             v_s, w_s, intervened = u_nom[0], u_nom[1], False
 
@@ -409,10 +514,16 @@ def run_simulation(
         ctrl_time_total += time.perf_counter() - t_ctrl_start
         u_prev = (v_s, w_s)
 
-        # Honest ground-truth clearance evaluation against ALL real obstacles (including unseen ones)
+        # Honest ground-truth clearance evaluation against ALL real static + dynamic obstacles
         true_clr, _, _ = true_world_obstacles.query_clearance_and_grad(
             rover.state[:2], robot_radius=rover_cfg.radius, search_margin=0.8
         )
+        if dyn_obs is not None and len(dyn_obs[0]) > 0:
+            d_centers, _, d_radii = dyn_obs
+            d_dists = np.hypot(d_centers[:, 0] - rover.state[0], d_centers[:, 1] - rover.state[1])
+            min_d_clr = float(np.min(d_dists - (rover_cfg.radius + d_radii)))
+            dyn_clr_list.append(min_d_clr)
+            true_clr = min(true_clr, min_d_clr)
 
         u_nom_list.append(u_nom)
         u_safe_list.append((v_s, w_s))
@@ -427,6 +538,8 @@ def run_simulation(
             dist_v, dist_w = 0.0, 0.0
 
         rover.step(v_s, w_s, dt, dist_v=dist_v, dist_omega=dist_w)
+        if odom_sim is not None:
+            odom_sim.propagate(rover.v_act, rover.omega_act, dt)
 
         # Reactive fallback replanning if CBF sustains intervention (both M2 and --no-fpv fallback)
         cbf_streak = (cbf_streak + 1) if intervened else 0
@@ -438,7 +551,7 @@ def run_simulation(
                 )
                 occ_updated = occ_grid | extra_grid
                 try:
-                    re_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_updated, xs, ys)
+                    re_astar = plan_astar((float(belief_state[0]), float(belief_state[1])), goal, occ_updated, xs, ys)
                     re_pruned = shortcut_path(
                         re_astar,
                         runtime_obstacles,
@@ -455,7 +568,7 @@ def run_simulation(
                         a_max=0.95,
                         a_lat_max=0.85,
                         v_start=max(0.15, rover.v_act),
-                        init_heading=float(rover.state[2]),
+                        init_heading=float(belief_state[2]),
                     )
                     progress_idx = 0
                     traj_step_offset = k + 1
@@ -466,7 +579,7 @@ def run_simulation(
                     last_replan_k = k
                     print(f"[Online Replan Skipped] t={k * dt:.2f}s ({exc}); relying on CBF-QP.")
 
-        if target_idx == len(ref_traj.t) - 1 and dist_goal < 0.06 and abs(rover.v_act) < 0.08:
+        if target_idx == len(ref_traj.t) - 1 and dist_goal_belief < 0.06 and abs(rover.v_act) < 0.08:
             break
 
     n_steps = len(states)
@@ -488,6 +601,10 @@ def run_simulation(
         cte=cte_arr,
         clearance=clr_arr,
         cbf_intervened=cbf_arr,
+        est_states=np.asarray(est_states_log, dtype=np.float64) if est_states_log else None,
+        raw_odom_states=np.asarray(raw_odom_log, dtype=np.float64) if raw_odom_log else None,
+        loc_pos_err=np.asarray(loc_err_log, dtype=np.float64) if loc_err_log else None,
+        raw_odom_err=np.asarray(raw_odom_err_log, dtype=np.float64) if raw_odom_err_log else None,
     )
 
     final_perceived = depth_mapper.get_perceived_obstacles() if depth_mapper is not None else None
@@ -499,6 +616,7 @@ def run_simulation(
         ref_traj=initial_ref_traj,
         replanned_traj=ref_traj if replan_count > 0 else None,
         perceived_obstacles=final_perceived,
+        dyn_manager=dyn_manager,
         log=log,
         rover_radius=rover_cfg.radius,
         bounds=bounds,
@@ -533,6 +651,9 @@ def run_simulation(
             fpv_rgb=fpv_rgb_arr,
             fpv_depth=fpv_depth_arr,
             perceived_snapshots=perceived_snapshots if depth_mapper is not None else None,
+            dyn_snapshots=dyn_snapshots if dyn_manager is not None else None,
+            dyn_colors=[sp.color for sp in dyn_manager.specs] if dyn_manager is not None else None,
+            mppi_pred_snapshots=mppi_pred_snapshots if mppi is not None else None,
             fov_deg=renderer.cfg.fov_x_deg if renderer is not None else 78.0,
             sense_range=depth_mapper.cfg.max_range if depth_mapper is not None else 2.65,
         )
@@ -543,7 +664,11 @@ def run_simulation(
     max_alat = float(np.max(np.abs(u_safe_arr[:, 0] * u_safe_arr[:, 1])))
     print("=== 3DGS 2D Rover Planning & Control Summary ===")
     print(f"Scene / Gaussians    : {scene_name if not ply_path else Path(ply_path).name} ({len(scene.means)} -> {len(obstacles_2d.centers)} 2D obs)")
-    print(f"Controller / Modes   : {controller_name.upper()} | CBF-QP={'ON' if use_cbf else 'OFF'} | Disturbance={'ON' if add_disturbance else 'OFF'}")
+    mode_tag = (
+        f"{controller_name.upper()} | CBF-QP={'ON' if use_cbf else 'OFF'} | "
+        f"Disturbance={'ON' if add_disturbance else 'OFF'} | DynObs={dyn_manager.count if dyn_manager else 0}"
+    )
+    print(f"Controller / Modes   : {mode_tag}")
     print(f"Planning Time        : {plan_ms:.2f} ms (Path length: {path_len:.2f} m)")
     print(f"Avg Control Step     : {avg_ctrl_ms:.3f} ms ({1000.0 / max(avg_ctrl_ms, 1e-6):.0f} Hz)")
     if renderer is not None:
@@ -556,8 +681,25 @@ def run_simulation(
         print(
             f"M2 Depth Perception  : {avg_perc_ms:.3f} ms/step | Perceived Voxels: {n_perc} | Replans: {replan_count}"
         )
+    if odom_sim is not None and log.loc_pos_err is not None and log.raw_odom_err is not None:
+        if localizer is not None:
+            avg_loc_ms = (loc_time_total / max(localizer.num_updates, 1)) * 1000.0
+            print(
+                f"M3 Splat-Loc         : ON ({localizer.num_accepted}/{localizer.num_updates} accepted, "
+                f"{avg_loc_ms:.1f} ms/upd) | Mean/Max ATE: {np.mean(log.loc_pos_err):.4f} / {np.max(log.loc_pos_err):.4f} m "
+                f"(Raw Odom Max: {np.max(log.raw_odom_err):.2f} m)"
+            )
+        else:
+            print(
+                f"M3 Splat-Loc         : OFF (Pure Odom Drift) | Mean/Max ATE: "
+                f"{np.mean(log.loc_pos_err):.4f} / {np.max(log.loc_pos_err):.4f} m"
+            )
+    col_steps = int(np.sum(clr_arr < 0.0))
     print(f"Mean / Max CTE       : {np.mean(cte_arr):.4f} m / {np.max(cte_arr):.4f} m")
-    print(f"Min Obstacle Clear   : {np.min(clr_arr):.4f} m | Max |a_lat|: {max_alat:.2f} m/s^2")
+    dyn_clr_str = f" | Min Dyn Clear: {min(dyn_clr_list):.4f} m" if dyn_clr_list else ""
+    print(
+        f"Min Obstacle Clear   : {np.min(clr_arr):.4f} m{dyn_clr_str} (Collisions: {col_steps} steps) | Max |a_lat|: {max_alat:.2f} m/s^2"
+    )
     print(f"Final Goal Error     : {final_dist:.4f} m")
     print(f"CBF Interventions    : {int(np.sum(cbf_arr))} / {n_steps} steps")
     print(f"Saved Dashboard      : {out_png.resolve()}")
@@ -583,8 +725,8 @@ def parse_args() -> argparse.Namespace:
         "--controller",
         type=str,
         default="lqr",
-        choices=["lqr", "pure_pursuit"],
-        help="Trajectory tracking controller",
+        choices=["lqr", "pure_pursuit", "mppi"],
+        help="Trajectory tracking controller (lqr, pure_pursuit, or GPU-parallel mppi)",
     )
     parser.add_argument("--no-cbf", action="store_true", help="Disable CBF-QP safety filter")
     parser.add_argument(
@@ -614,6 +756,21 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Inject continuous wheel-slip and yaw-rate disturbances into rover dynamics",
     )
+    parser.add_argument(
+        "--odom-drift",
+        action="store_true",
+        help="Simulate realistic wheel-odometry drift (controller/perception use drifted pose belief)",
+    )
+    parser.add_argument(
+        "--splat-loc",
+        action="store_true",
+        help="Enable M3 differentiable 3DGS pose refinement (Splat-Loc) to cancel odometry drift",
+    )
+    parser.add_argument(
+        "--dynamic-obstacles",
+        action="store_true",
+        help="Spawn V3 4D moving warehouse obstacles patrolling across the rover corridors",
+    )
     parser.add_argument("--no-fpv", action="store_true", help="Disable PyTorch 3DGS first-person rendering")
     parser.add_argument("--animate", action="store_true", help="Save animated GIF (requires Pillow)")
     parser.add_argument("--show", action="store_true", help="Display interactive Matplotlib window")
@@ -632,6 +789,9 @@ if __name__ == "__main__":
         unmapped_seed=args.seed,
         init_offset=args.init_offset,
         add_disturbance=args.disturbance,
+        odom_drift=args.odom_drift,
+        use_splat_loc=args.splat_loc,
+        dynamic_obstacles=args.dynamic_obstacles,
         use_fpv=not args.no_fpv,
         make_gif=args.animate,
         show=args.show,

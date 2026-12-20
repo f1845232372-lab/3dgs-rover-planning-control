@@ -1,6 +1,6 @@
-# 3DGS 场景下 2D 地面小车规控入门项目（V2-M2：去上帝视角 · FPV 深度感知闭环）
+# 3DGS 场景下 2D 地面小车规控入门项目（V3：GPU 并行 MPPI + 4D 移动动态障碍避障）
 
-本项目是**方案 A（3DGS + 运控/规控）**的零编译工程，基于 `numpy`、`scipy`、`matplotlib` 与 `PyTorch` 跑通完整的“3DGS 地图投影 + 第一视角 RGB/中值深度渲染 + 纯几何在线发现未知障碍 + 动态局部重规划 + LQR/CBF-QP 控制”闭环。
+本项目是**方案 A（3DGS + 运控/规控）**的零编译工程，基于 `numpy`、`scipy`、`matplotlib` 与 `PyTorch` 跑通完整的“3DGS/4D 场景渲染 + Splat-Loc 可微位姿纠偏 + FPV 深度未知障碍发现 + GPU 并行采样 MPPI / LQR + 速度感知 CBF-QP 安全滤波”闭环。
 
 ## 1. 核心架构与文件说明
 
@@ -9,6 +9,9 @@
 | `gaussian_scene.py` | **3DGS 场景与碰撞建模** | 合成 3DGS 场景生成、标准 `.ply` 解析、高度切片与低不透明度去噪（Floater Pruning）、3D 协方差 `Σ = R S S^T R^T` 到 2D 椭圆投影、`KD-Tree` 加速与精确点到椭圆欧氏距离计算 |
 | `renderer.py` | **3DGS 轻量可微渲染器** | 纯 PyTorch GPU 向量化 EWA Splatting：透视雅可比 `Σ_2d = J Σ_cam J^T + 0.3I`、视锥剪枝、深度排序与分块 α 混合，支持**可微期望深度**与抗飞点**中值表面深度**，对相机位姿可求导 |
 | `perception.py` | **FPV 深度未知障碍感知（M2）** | 纯几何针孔反投影、深度跳变边缘滤除、基于静态地图 EDT 的新奇体素确认，将相机实时发现的未建图障碍动态注入 2D 碰撞地图 |
+| `localizer.py` | **Splat-Loc 可微位姿纠偏（M3）** | 轮速里程计系统漂移模拟 + 基于 `48×36` 粗分辨率可微 3DGS 渲染的 Huber 光度/深度残差反向传播优化（PyTorch Autograd），实时对抗里程计累计漂移 |
+| `dynamic_obstacles.py` | **4D 移动动态障碍物（V3）** | 仓库巡航移动 AGV 集群（精确位置 `p(t)` 与速度 `v(t)`），实时更新 3DGS 动态高斯球供 FPV 渲染，并供 MPPI / 动态 CBF 预测避让 |
+| `mppi_controller.py` | **GPU 并行采样 MPPI（V3）** | 纯 PyTorch CUDA 并行滚动优化（`K=1024` 条平滑轨迹 × `1.28 s` 前瞻），O(1) GPU 静态 ESDF 双线性查表 + 4D 移动障碍时空预测避障 |
 | `planner.py` | **全局规划与时间参数化** | ESDF 引导的 8 邻域 `A*`、占据栅格预过滤加速的精确椭圆视线剪枝（Shortcutting）、弧长三次样条平滑（`CubicSpline`）、受横向/纵向加速度限制的前向-后向速度规划 |
 | `controller.py` | **机器人动力学与闭环控制** | 差速轮运动学模型（含一阶执行器延迟与限幅）、车体系误差状态离散 `LQR` 跟踪器、`Pure Pursuit` 对比基线、以及参考 *SAFER-Splat* 思想的 **2D 椭圆 `CBF-QP` 安全滤波器** |
 | `visualizer.py` | **3D / 2D / FPV 可视化** | 3D 场景视角、2D 投影高斯椭圆与轨迹足迹、第一视角 RGB/深度关键帧（`fpv_keyframes.png`）、CTE/安全距离/控制量曲线及三联 GIF 动画 |
@@ -38,7 +41,20 @@ python main.py --scene warehouse --unmapped-count 3 --seed 12 --disturbance
 python main.py --scene warehouse --unmapped-obstacle --no-cbf
 ```
 
-3. **对比 `LQR` vs `Pure Pursuit` 跟踪误差**（加初始偏移以看清收敛过程）：
+3. **M3 里程计漂移对抗与 V2 全栈压测（纯漂移 vs Splat-Loc 纠偏 vs 全栈联合）**：
+```powershell
+python main.py --scene warehouse --odom-drift
+python main.py --scene warehouse --odom-drift --splat-loc
+python main.py --scene warehouse --unmapped-count 2 --disturbance --odom-drift --splat-loc --animate
+```
+
+4. **V3：4D 移动动态障碍物下正面对比 `LQR + CBF` vs `GPU MPPI + CBF`**：
+```powershell
+python main.py --scene warehouse --controller lqr --dynamic-obstacles --disturbance
+python main.py --scene warehouse --controller mppi --dynamic-obstacles --disturbance --animate
+```
+
+5. **对比 `LQR` vs `Pure Pursuit` 跟踪误差**（加初始偏移以看清收敛过程）：
 ```powershell
 python main.py --controller lqr --init-offset
 python main.py --controller pure_pursuit --init-offset

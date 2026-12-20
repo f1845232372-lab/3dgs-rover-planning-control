@@ -67,6 +67,13 @@ class TorchGaussianRenderer:
         self.sigma3 = torch.from_numpy(Sigma3_np).to(self.device)      # (N, 3, 3)
         self.opacities = torch.from_numpy(opac_np).to(self.device)     # (N,)
         self.colors = torch.from_numpy(cols_np).to(self.device)        # (N, 3)
+        self._static_count = int(len(means_np))
+
+        # Keep immutable static base references so 4D dynamic splats can update every frame
+        self._static_means = self.means
+        self._static_sigma3 = self.sigma3
+        self._static_opacities = self.opacities
+        self._static_colors = self.colors
 
         # Pinhole intrinsics
         w, h = self.cfg.width, self.cfg.height
@@ -83,6 +90,29 @@ class TorchGaussianRenderer:
         self.py = grid_y  # (H, W)
 
         self.bg = torch.tensor(self.cfg.bg_color, dtype=torch.float32, device=self.device)
+
+    def set_dynamic_gaussians(
+        self,
+        means_np: np.ndarray,
+        sigma3_np: np.ndarray,
+        opac_np: np.ndarray,
+        cols_np: np.ndarray,
+    ) -> None:
+        """Append or replace 4D moving Gaussian splats on GPU without rebuilding static tensors."""
+        if len(means_np) == 0:
+            self.means = self._static_means
+            self.sigma3 = self._static_sigma3
+            self.opacities = self._static_opacities
+            self.colors = self._static_colors
+            return
+        d_m = torch.from_numpy(means_np.astype(np.float32)).to(self.device)
+        d_s = torch.from_numpy(sigma3_np.astype(np.float32)).to(self.device)
+        d_o = torch.from_numpy(opac_np.astype(np.float32)).to(self.device)
+        d_c = torch.from_numpy(cols_np.astype(np.float32)).to(self.device)
+        self.means = torch.cat([self._static_means, d_m], dim=0)
+        self.sigma3 = torch.cat([self._static_sigma3, d_s], dim=0)
+        self.opacities = torch.cat([self._static_opacities, d_o], dim=0)
+        self.colors = torch.cat([self._static_colors, d_c], dim=0)
 
     def _camera_rotation_cw(self, yaw: torch.Tensor) -> torch.Tensor:
         """Build 3x3 world-to-camera rotation matrix R_cw (X_cam=right, Y_cam=down, Z_cam=fwd)."""
