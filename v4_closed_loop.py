@@ -1,13 +1,12 @@
-"""M4-2: V4 Fast-Slow Dual-System Closed-Loop Navigation Runner & Zero-Shot Baseline.
+"""M4-2 / Industrial V4: Fast-Slow Dual-System Closed-Loop Runner, Watchdog & Monte-Carlo Bench.
 
 Architecture:
-- Slow System (0.5~1.5 Hz): `VLAPlanner` (Mock local / Remote RTX 4090 Qwen2.5-VL-7B / Local HF+LoRA)
-  reads live 3DGS FPV RGB + natural-language instruction and outputs structured local ego waypoints.
-- Fast System (25~80 Hz): Reuses V3 `GPU_MPPIController` + velocity-aware `GaussianCBFSafetyFilter`
-  + M2 `DepthObstacleMapper` + M3 `SplatLocLocalizer` to track local VLA waypoints with 0 collisions.
-
-Also includes a strict single-variable safety ablation mode (`--ablation`) comparing
-CBF-QP ON vs OFF under realistic noisy / hallucinating zero-shot VLM waypoint proposals.
+- Slow System (0.5~1.5 Hz): `AsyncSlowPlanner` wrapping `VLAPlanner` (Mock local / Remote RTX 4090
+  Qwen2.5-VL-7B / Local HF+LoRA) with `"sync"`, `"sim_delayed"`, and non-blocking `"threaded"`
+  execution, delayed-action re-anchoring, and a 3-state Fail-Safe Watchdog.
+- Fast System (25~90 Hz): Reuses V3 `GPU_MPPIController` + velocity-aware `GaussianCBFSafetyFilter`
+  + M2 `DepthObstacleMapper` + M3 `SplatLocLocalizer` so the rover stays 0-collision even under
+  slow-system inference latency, hallucinated waypoints, or mid-mission VLM outages.
 """
 
 from __future__ import annotations
@@ -21,9 +20,16 @@ from typing import List, Optional, Tuple
 
 import matplotlib
 import matplotlib.pyplot as plt
-from matplotlib.patches import Circle
 import numpy as np
 
+from async_vla_runtime import (
+    AsyncRuntimeConfig,
+    AsyncSlowPlanner,
+    SensorFrame,
+    WatchdogConfig,
+    WatchdogStatus,
+    build_watchdog_override_trajectory,
+)
 from controller import (
     DiffDriveRover,
     GaussianCBFSafetyFilter,
@@ -32,7 +38,6 @@ from controller import (
     apply_rate_and_grip_limits,
 )
 from gaussian_scene import (
-    GaussianScene,
     ObstacleEllipses2D,
     create_demo_3dgs_scene,
     create_warehouse_3dgs_scene,
@@ -63,6 +68,8 @@ class V4EpisodeResult:
     instruction: str
     backend: str
     renderer_backend: str
+    async_mode: str
+    sim_latency_s: float
     use_cbf: bool
     success: bool
     reason_stop: str
@@ -73,6 +80,9 @@ class V4EpisodeResult:
     dyn_clearance: Optional[np.ndarray]
     dist_to_goal: np.ndarray
     cbf_intervened: np.ndarray
+    watchdog_states: List[str]
+    watchdog_degraded_steps: int
+    watchdog_estop_steps: int
     slow_times: np.ndarray
     slow_actions: List[VLAAction]
     slow_poses: List[np.ndarray]
@@ -87,6 +97,8 @@ class V4EpisodeResult:
     avg_render_ms: float
     avg_slow_vla_ms: float
     vla_parse_rate: float
+    reanchored_count: int
+    dropped_outage_count: int
     perceived_voxels: int
     bounds: Tuple[float, float, float, float]
     start: Tuple[float, float]
@@ -102,23 +114,33 @@ def run_v4_episode(
     scene_name: str = "warehouse",
     instruction: Optional[str] = None,
     vla_cfg: Optional[VLAConfig] = None,
+    async_cfg: Optional[AsyncRuntimeConfig] = None,
     controller_name: str = "mppi",
     use_cbf: bool = True,
     dynamic_obstacles: bool = False,
+    dyn_phase_offset: float = 0.0,
     unmapped_count: int = 0,
     unmapped_seed: int = 7,
+    init_jitter: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     odom_drift: bool = False,
     use_splat_loc: bool = False,
     renderer_backend: str = "auto",
     align_ground: bool = False,
     voxel_size: Optional[float] = None,
-    max_time_s: float = 48.0,
+    max_time_s: float = 54.0,
     label: str = "V4-FastSlow",
+    verbose: bool = True,
+    shared_vla: Optional[VLAPlanner] = None,
     save_dashboard: Optional[Path] = None,
     save_trace_json: Optional[Path] = None,
 ) -> V4EpisodeResult:
-    """Execute one full V4 Fast-Slow (VLA slow system + MPPI/CBF fast system) navigation run."""
+    """Execute one full V4 Fast-Slow (Async VLA + Watchdog + MPPI/CBF-QP) navigation run."""
     vcfg = vla_cfg if vla_cfg is not None else VLAConfig()
+    acfg = (
+        async_cfg
+        if async_cfg is not None
+        else AsyncRuntimeConfig(mode="sync", slow_period_s=vcfg.slow_period_s)
+    )
     dt = 0.04
 
     # 1. Load or build 3DGS scene
@@ -130,7 +152,7 @@ def run_v4_episode(
             auto_align_ground=align_ground,
             return_align_info=True,
         )
-        if align_info is not None:
+        if align_info is not None and verbose:
             print(f"[M4-1 Ground Align] Corrected tilt={align_info.tilt_deg:.2f} deg.")
         bounds = estimate_navigable_bounds(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, margin=0.4)
         start = (float(bounds[0] + 0.9), float(bounds[2] + 0.9))
@@ -168,7 +190,6 @@ def run_v4_episode(
 
     extra_scene, extra_obs = None, None
     if unmapped_count > 0:
-        # Place unmapped crates along the corridor using a quick reference polyline (never given to VLA/MPPI!)
         from gaussian_scene import rasterize_occupancy_grid
         from planner import plan_astar
 
@@ -190,13 +211,19 @@ def run_v4_episode(
     render_scene = merge_scenes(scene, extra_scene)
     runtime_obstacles = obstacles_2d
 
-    # 3. Initialize M4-1 Renderer, M2 Perception, M3 Localizer, V3 Fast Stack & M4-2 Slow VLA
+    # 3. Initialize M4-1 Renderer, M2 Perception, M3 Localizer, V3 Fast Stack & Async Slow VLA
     renderer = GSplatRenderer(render_scene, backend=renderer_backend)
     depth_mapper = DepthObstacleMapper(renderer.cfg, obstacles_2d, bounds=bounds)
 
-    # Initial heading pointed broadly toward the first semantic zone
-    init_yaw = 1.15 if scene_id == "warehouse" else 0.70
-    init_state = np.array([start[0], start[1], init_yaw], dtype=np.float64)
+    base_yaw = 1.15 if scene_id == "warehouse" else 0.70
+    init_state = np.array(
+        [
+            start[0] + float(init_jitter[0]),
+            start[1] + float(init_jitter[1]),
+            base_yaw + float(init_jitter[2]),
+        ],
+        dtype=np.float64,
+    )
     renderer.render_numpy(init_state)  # CUDA warmup
 
     if use_splat_loc and not odom_drift:
@@ -220,13 +247,21 @@ def run_v4_episode(
             localizer.num_accepted = 0
 
     rover = DiffDriveRover(init_state, rover_cfg)
-    vla = VLAPlanner(cfg=vcfg, scene_name=scene_id, goal_xy=goal)
+    if shared_vla is not None:
+        vla = shared_vla
+        vla.scene_name = scene_id
+        vla.goal_xy = goal
+        vla.num_calls = 0
+        vla.num_parse_ok = 0
+        vla.total_latency_ms = 0.0
+    else:
+        vla = VLAPlanner(cfg=vcfg, scene_name=scene_id, goal_xy=goal)
     vla.reset_mission(task_text)
+    async_planner = AsyncSlowPlanner(vla, cfg=acfg)
 
     mppi = None
     lqr = LQRTracker(dt=dt)
     if controller_name == "mppi":
-        # Slightly softer tracking weight so MPPI smoothly bends imperfect VLA ribbons around obstacles
         mppi_cfg = MPPIConfig(
             w_pos=11.0,
             w_terminal=3.5,
@@ -242,7 +277,6 @@ def run_v4_episode(
         )
     cbf = GaussianCBFSafetyFilter(rover_cfg)
 
-    slow_interval_steps = max(4, int(round(vcfg.slow_period_s / dt)))
     max_steps = int(round(max_time_s / dt))
 
     states_log = []
@@ -251,6 +285,7 @@ def run_v4_episode(
     dyn_clr_log = []
     dist_goal_log = []
     cbf_flags = []
+    watchdog_log: List[str] = []
     loc_err_log = []
     slow_times = []
     slow_actions: List[VLAAction] = []
@@ -269,7 +304,13 @@ def run_v4_episode(
     if mppi is not None:
         dummy_act = VLAAction(
             waypoints_ego=np.array([[0.5, 0.0], [1.0, 0.0], [1.5, 0.0]]),
-            waypoints_world=np.array([[start[0] + 0.5, start[1]], [start[0] + 1.0, start[1]], [start[0] + 1.5, start[1]]]),
+            waypoints_world=np.array(
+                [
+                    [init_state[0] + 0.5, init_state[1]],
+                    [init_state[0] + 1.0, init_state[1]],
+                    [init_state[0] + 1.5, init_state[1]],
+                ]
+            ),
             semantic_action="MOVE_FORWARD",
             target_speed=0.6,
         )
@@ -277,141 +318,168 @@ def run_v4_episode(
         mppi.compute_control(init_state, 0.0, 0.0, dummy_traj, 0, None, u_prev=(0.0, 0.0))
         mppi.reset()
 
-    for k in range(max_steps):
-        t_cur = k * dt
-        states_log.append(rover.state.copy())
-        belief_state = odom_sim.state.copy() if odom_sim is not None else rover.state.copy()
+    try:
+        for k in range(max_steps):
+            t_cur = k * dt
+            t_dyn = t_cur + dyn_phase_offset
+            states_log.append(rover.state.copy())
+            belief_state = odom_sim.state.copy() if odom_sim is not None else rover.state.copy()
 
-        dyn_obs = None
-        if dyn_manager is not None:
-            dyn_obs = dyn_manager.states_at(t_cur)
-            renderer.set_dynamic_gaussians(*dyn_manager.gaussian_splats_at(t_cur))
+            dyn_obs = None
+            if dyn_manager is not None:
+                dyn_obs = dyn_manager.states_at(t_dyn)
+                renderer.set_dynamic_gaussians(*dyn_manager.gaussian_splats_at(t_dyn))
 
-        # Fast-system FPV rendering (for M2 depth perception + M3 Splat-Loc)
-        t_r0 = time.perf_counter()
-        rgb_frame, depth_frame, hit_alpha = renderer.render_numpy(rover.state)
-        render_time_total += time.perf_counter() - t_r0
+            # Fast-system FPV rendering (for M2 depth perception + M3 Splat-Loc)
+            t_r0 = time.perf_counter()
+            rgb_frame, depth_frame, hit_alpha = renderer.render_numpy(rover.state)
+            render_time_total += time.perf_counter() - t_r0
 
-        # M3 Splat-Loc pose refinement
-        if localizer is not None and odom_sim is not None and k > 0 and (k % localizer.cfg.update_every == 0):
-            refined_pose, accepted, _, _ = localizer.refine_pose(belief_state, rgb_frame, depth_frame, hit_alpha)
-            if accepted:
-                odom_sim.set_state(refined_pose)
-                belief_state = odom_sim.state.copy()
+            # M3 Splat-Loc pose refinement
+            if localizer is not None and odom_sim is not None and k > 0 and (k % localizer.cfg.update_every == 0):
+                refined_pose, accepted, _, _ = localizer.refine_pose(
+                    belief_state, rgb_frame, depth_frame, hit_alpha
+                )
+                if accepted:
+                    odom_sim.set_state(refined_pose)
+                    belief_state = odom_sim.state.copy()
 
-        if odom_sim is not None:
-            loc_err_log.append(float(np.hypot(belief_state[0] - rover.state[0], belief_state[1] - rover.state[1])))
+            if odom_sim is not None:
+                loc_err_log.append(float(np.hypot(belief_state[0] - rover.state[0], belief_state[1] - rover.state[1])))
 
-        # M2 online depth perception (discovers unmapped static crates)
-        ex_circ = (dyn_obs[0], dyn_obs[2]) if dyn_obs is not None else None
-        new_perc = depth_mapper.update(belief_state, depth_frame, hit_alpha, exclude_circles=ex_circ)
-        if new_perc > 0:
-            perc_obs = depth_mapper.get_perceived_obstacles()
-            runtime_obstacles = merge_obstacles(obstacles_2d, perc_obs)
-            if mppi is not None:
-                mppi.update_esdf(runtime_obstacles)
+            # M2 online depth perception (discovers unmapped static crates)
+            ex_circ = (dyn_obs[0], dyn_obs[2]) if dyn_obs is not None else None
+            new_perc = depth_mapper.update(belief_state, depth_frame, hit_alpha, exclude_circles=ex_circ)
+            if new_perc > 0:
+                perc_obs = depth_mapper.get_perceived_obstacles()
+                runtime_obstacles = merge_obstacles(obstacles_2d, perc_obs)
+                if mppi is not None:
+                    mppi.update_esdf(runtime_obstacles)
 
-        # ---- SLOW SYSTEM (0.5~1.5 Hz): VLM / VLA Local Waypoint Planning ----
-        if local_traj is None or (k % slow_interval_steps == 0):
+            # ---- SLOW SYSTEM (Async / Delayed / Sync): SensorFrame -> AsyncSlowPlanner ----
             if vcfg.backend == "mock":
                 vlm_rgb = np.clip(rgb_frame * 255.0, 0.0, 255.0).astype(np.uint8)
             else:
                 vlm_rgb = renderer.render_vlm_rgb(
                     rover.state, width=vcfg.vlm_image_width, height=vcfg.vlm_image_height
                 )
-            act = vla.plan(
-                instruction=task_text,
-                rgb_uint8=vlm_rgb,
-                pose_xyyaw=belief_state,
+
+            frame = SensorFrame(
+                timestamp_s=t_cur,
+                pose_belief=belief_state,
                 v_act=rover.v_act,
+                omega_act=rover.omega_act,
+                rgb_uint8=vlm_rgb,
                 depth_frame=depth_frame,
                 hit_alpha=hit_alpha,
             )
-            slow_times.append(t_cur)
-            slow_actions.append(act)
-            slow_poses.append(belief_state.copy())
+            new_act, wd_status, is_new_plan = async_planner.step(frame, task_text)
+            watchdog_log.append(wd_status)
 
-            if len(keyframe_rgb) < 8 and (k == 0 or len(slow_actions) % 5 == 0 or act.task_complete):
-                tag = f"t={t_cur:.1f}s | {act.semantic_action} | {act.subgoal_name}"
-                keyframe_rgb.append((t_cur, np.clip(rgb_frame, 0.0, 1.0), tag))
+            if is_new_plan and new_act is not None:
+                slow_times.append(t_cur)
+                slow_actions.append(new_act)
+                slow_poses.append(belief_state.copy())
 
-            local_traj = vla_action_to_local_trajectory(belief_state, rover.v_act, act, dt=dt)
-            local_traj_start_k = k
+                if len(keyframe_rgb) < 8 and (len(slow_actions) == 1 or len(slow_actions) % 5 == 0 or new_act.task_complete):
+                    tag = f"t={t_cur:.1f}s | {new_act.semantic_action} | {new_act.subgoal_name}"
+                    keyframe_rgb.append((t_cur, np.clip(rgb_frame, 0.0, 1.0), tag))
 
-        # ---- FAST SYSTEM (25~80 Hz): MPPI / LQR + Velocity-Aware CBF-QP ----
-        assert local_traj is not None
-        local_k = min(k - local_traj_start_k, len(local_traj.t) - 1)
-        # Snap to nearest point on the current local VLA spline ribbon
-        dists_loc = np.hypot(local_traj.x - belief_state[0], local_traj.y - belief_state[1])
-        near_loc = int(np.argmin(dists_loc))
-        target_idx = min(max(local_k, near_loc), len(local_traj.t) - 1)
+                local_traj = vla_action_to_local_trajectory(belief_state, rover.v_act, new_act, dt=dt)
+                local_traj_start_k = k
 
-        t_c0 = time.perf_counter()
-        if controller_name == "mppi" and mppi is not None:
-            u_nom = mppi.compute_control(
-                belief_state,
-                rover.v_act,
-                rover.omega_act,
-                local_traj,
-                target_idx,
-                dyn_obs=dyn_obs,
-                u_prev=u_prev,
+            # Apply Watchdog override safely (also holds cleanly until very first async plan arrives)
+            if local_traj is None or wd_status != WatchdogStatus.HEALTHY:
+                eff_status = WatchdogStatus.FAILED_SAFE_STOP if local_traj is None else wd_status
+                active_traj = build_watchdog_override_trajectory(
+                    belief_state,
+                    rover.v_act,
+                    eff_status,
+                    local_traj,
+                    dt=dt,
+                    degraded_speed_cap=acfg.watchdog.degraded_speed_cap,
+                )
+            else:
+                active_traj = local_traj
+
+            assert active_traj is not None
+            if local_traj is None or wd_status == WatchdogStatus.FAILED_SAFE_STOP:
+                target_idx = 0
+            else:
+                local_k = min(k - local_traj_start_k, len(active_traj.t) - 1)
+                dists_loc = np.hypot(active_traj.x - belief_state[0], active_traj.y - belief_state[1])
+                near_loc = int(np.argmin(dists_loc))
+                target_idx = min(max(local_k, near_loc), len(active_traj.t) - 1)
+
+            # ---- FAST SYSTEM (25~90 Hz): MPPI / LQR + Velocity-Aware CBF-QP ----
+            t_c0 = time.perf_counter()
+            if controller_name == "mppi" and mppi is not None:
+                u_nom = mppi.compute_control(
+                    belief_state,
+                    rover.v_act,
+                    rover.omega_act,
+                    active_traj,
+                    target_idx,
+                    dyn_obs=dyn_obs,
+                    u_prev=u_prev,
+                )
+            else:
+                u_nom = lqr.compute_control(
+                    belief_state,
+                    float(active_traj.x[target_idx]),
+                    float(active_traj.y[target_idx]),
+                    float(active_traj.theta[target_idx]),
+                    float(active_traj.v[target_idx]),
+                    float(active_traj.omega[target_idx]),
+                )
+
+            if use_cbf:
+                v_s, w_s, intervened, min_clr_known = cbf.filter(
+                    belief_state, u_nom, runtime_obstacles, u_prev=u_prev, dyn_obs=dyn_obs
+                )
+            else:
+                min_clr_known, _, _ = runtime_obstacles.query_clearance_and_grad(
+                    belief_state[:2], robot_radius=rover_cfg.radius
+                )
+                v_s, w_s, intervened = u_nom[0], u_nom[1], False
+
+            v_s, w_s = apply_rate_and_grip_limits(
+                (v_s, w_s),
+                u_prev,
+                dt,
+                rover_cfg,
+                emergency=(intervened and min_clr_known < 0.08),
             )
-        else:
-            u_nom = lqr.compute_control(
-                belief_state,
-                float(local_traj.x[target_idx]),
-                float(local_traj.y[target_idx]),
-                float(local_traj.theta[target_idx]),
-                float(local_traj.v[target_idx]),
-                float(local_traj.omega[target_idx]),
+            ctrl_time_total += time.perf_counter() - t_c0
+            u_prev = (v_s, w_s)
+
+            # Honest ground-truth clearance evaluation
+            true_clr, _, _ = true_world_obstacles.query_clearance_and_grad(
+                rover.state[:2], robot_radius=rover_cfg.radius, search_margin=0.8
             )
+            if dyn_obs is not None and len(dyn_obs[0]) > 0:
+                d_centers, _, d_radii = dyn_obs
+                d_dists = np.hypot(d_centers[:, 0] - rover.state[0], d_centers[:, 1] - rover.state[1])
+                min_d_clr = float(np.min(d_dists - (rover_cfg.radius + d_radii)))
+                dyn_clr_log.append(min_d_clr)
+                true_clr = min(true_clr, min_d_clr)
 
-        if use_cbf:
-            v_s, w_s, intervened, min_clr_known = cbf.filter(
-                belief_state, u_nom, runtime_obstacles, u_prev=u_prev, dyn_obs=dyn_obs
-            )
-        else:
-            min_clr_known, _, _ = runtime_obstacles.query_clearance_and_grad(
-                belief_state[:2], robot_radius=rover_cfg.radius
-            )
-            v_s, w_s, intervened = u_nom[0], u_nom[1], False
+            d_goal = float(np.hypot(rover.state[0] - goal[0], rover.state[1] - goal[1]))
+            u_safe_log.append((v_s, w_s))
+            clr_log.append(true_clr)
+            dist_goal_log.append(d_goal)
+            cbf_flags.append(intervened)
 
-        v_s, w_s = apply_rate_and_grip_limits(
-            (v_s, w_s),
-            u_prev,
-            dt,
-            rover_cfg,
-            emergency=(intervened and min_clr_known < 0.08),
-        )
-        ctrl_time_total += time.perf_counter() - t_c0
-        u_prev = (v_s, w_s)
+            rover.step(v_s, w_s, dt)
+            if odom_sim is not None:
+                odom_sim.propagate(rover.v_act, rover.omega_act, dt)
 
-        # Honest ground-truth clearance evaluation
-        true_clr, _, _ = true_world_obstacles.query_clearance_and_grad(
-            rover.state[:2], robot_radius=rover_cfg.radius, search_margin=0.8
-        )
-        if dyn_obs is not None and len(dyn_obs[0]) > 0:
-            d_centers, _, d_radii = dyn_obs
-            d_dists = np.hypot(d_centers[:, 0] - rover.state[0], d_centers[:, 1] - rover.state[1])
-            min_d_clr = float(np.min(d_dists - (rover_cfg.radius + d_radii)))
-            dyn_clr_log.append(min_d_clr)
-            true_clr = min(true_clr, min_d_clr)
-
-        d_goal = float(np.hypot(rover.state[0] - goal[0], rover.state[1] - goal[1]))
-        u_safe_log.append((v_s, w_s))
-        clr_log.append(true_clr)
-        dist_goal_log.append(d_goal)
-        cbf_flags.append(intervened)
-
-        rover.step(v_s, w_s, dt)
-        if odom_sim is not None:
-            odom_sim.propagate(rover.v_act, rover.omega_act, dt)
-
-        if d_goal < 0.45:
-            success = True
-            reason_stop = "goal_reached"
-            break
+            if d_goal < 0.45:
+                success = True
+                reason_stop = "goal_reached"
+                break
+    finally:
+        async_planner.close()
 
     n_steps = len(states_log)
     t_arr = np.arange(n_steps, dtype=np.float64) * dt
@@ -424,6 +492,11 @@ def run_v4_episode(
     path_len = float(np.sum(np.hypot(np.diff(states_arr[:, 0]), np.diff(states_arr[:, 1])))) if n_steps > 1 else 0.0
     final_err = float(np.hypot(states_arr[-1, 0] - goal[0], states_arr[-1, 1] - goal[1]))
     final_perc = depth_mapper.get_perceived_obstacles()
+    avg_slow_ms = (
+        float(np.mean(async_planner.stats.latencies_ms))
+        if async_planner.stats.latencies_ms
+        else (vla.total_latency_ms / max(vla.num_calls, 1))
+    )
 
     res = V4EpisodeResult(
         label=label,
@@ -431,6 +504,8 @@ def run_v4_episode(
         instruction=task_text,
         backend=vcfg.backend,
         renderer_backend=renderer.backend,
+        async_mode=async_planner.mode,
+        sim_latency_s=acfg.sim_latency_s,
         use_cbf=use_cbf,
         success=success,
         reason_stop=reason_stop,
@@ -441,6 +516,9 @@ def run_v4_episode(
         dyn_clearance=np.asarray(dyn_clr_log, dtype=np.float64) if dyn_clr_log else None,
         dist_to_goal=dgoal_arr,
         cbf_intervened=cbf_arr,
+        watchdog_states=watchdog_log,
+        watchdog_degraded_steps=async_planner.stats.degraded_steps,
+        watchdog_estop_steps=async_planner.stats.estop_steps,
         slow_times=np.asarray(slow_times, dtype=np.float64),
         slow_actions=slow_actions,
         slow_poses=slow_poses,
@@ -453,8 +531,10 @@ def run_v4_episode(
         cbf_interventions=int(np.sum(cbf_arr)),
         avg_fast_ctrl_ms=(ctrl_time_total / max(n_steps, 1)) * 1000.0,
         avg_render_ms=(render_time_total / max(n_steps, 1)) * 1000.0,
-        avg_slow_vla_ms=(vla.total_latency_ms / max(vla.num_calls, 1)),
+        avg_slow_vla_ms=avg_slow_ms,
         vla_parse_rate=float(vla.num_parse_ok / max(vla.num_calls, 1)),
+        reanchored_count=async_planner.stats.reanchored_count,
+        dropped_outage_count=async_planner.stats.dropped_outage,
         perceived_voxels=len(final_perc.centers),
         bounds=bounds,
         start=start,
@@ -465,14 +545,16 @@ def run_v4_episode(
         dyn_manager=dyn_manager,
     )
 
-    print(
-        f"[{res.label}] Success={res.success} ({res.reason_stop}) | Steps={n_steps} ({t_arr[-1]:.1f}s) | "
-        f"Path={res.path_length_m:.2f}m | GoalErr={res.final_goal_err_m:.3f}m | "
-        f"MinClr={res.min_clearance_m:.4f}m | Collisions={res.collision_steps} | "
-        f"CBF={res.cbf_interventions}/{n_steps} | Fast={res.avg_fast_ctrl_ms:.2f}ms "
-        f"({1000.0/max(res.avg_fast_ctrl_ms, 1e-6):.0f}Hz) | SlowVLA={res.avg_slow_vla_ms:.1f}ms "
-        f"(parse={res.vla_parse_rate:.0%}) | Renderer={res.renderer_backend}"
-    )
+    if verbose:
+        print(
+            f"[{res.label}] Success={res.success} ({res.reason_stop}) | Steps={n_steps} ({t_arr[-1]:.1f}s) | "
+            f"Path={res.path_length_m:.2f}m | GoalErr={res.final_goal_err_m:.3f}m | "
+            f"MinClr={res.min_clearance_m:.4f}m | Collisions={res.collision_steps} | "
+            f"CBF={res.cbf_interventions}/{n_steps} | WD(deg/stop)={res.watchdog_degraded_steps}/{res.watchdog_estop_steps} | "
+            f"Fast={res.avg_fast_ctrl_ms:.2f}ms ({1000.0/max(res.avg_fast_ctrl_ms, 1e-6):.0f}Hz) | "
+            f"SlowVLA={res.avg_slow_vla_ms:.1f}ms (mode={res.async_mode}, reanch={res.reanchored_count}) | "
+            f"Renderer={res.renderer_backend}"
+        )
 
     if save_dashboard is not None:
         render_v4_dashboard(res, save_dashboard)
@@ -482,7 +564,7 @@ def run_v4_episode(
 
 
 def export_v4_trace_json(res: V4EpisodeResult, out_path: Path) -> Path:
-    """Save compact JSON summary of slow-system VLA decisions and episode metrics."""
+    """Save compact JSON summary of slow-system VLA decisions, Watchdog stats, and metrics."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "label": res.label,
@@ -490,6 +572,8 @@ def export_v4_trace_json(res: V4EpisodeResult, out_path: Path) -> Path:
         "instruction": res.instruction,
         "vla_backend": res.backend,
         "renderer_backend": res.renderer_backend,
+        "async_mode": res.async_mode,
+        "sim_latency_s": res.sim_latency_s,
         "use_cbf": res.use_cbf,
         "metrics": {
             "success": res.success,
@@ -499,6 +583,10 @@ def export_v4_trace_json(res: V4EpisodeResult, out_path: Path) -> Path:
             "min_clearance_m": round(res.min_clearance_m, 4),
             "collision_steps": res.collision_steps,
             "cbf_interventions": res.cbf_interventions,
+            "watchdog_degraded_steps": res.watchdog_degraded_steps,
+            "watchdog_estop_steps": res.watchdog_estop_steps,
+            "reanchored_count": res.reanchored_count,
+            "dropped_outage_count": res.dropped_outage_count,
             "avg_fast_ctrl_ms": round(res.avg_fast_ctrl_ms, 3),
             "avg_render_ms": round(res.avg_render_ms, 3),
             "avg_slow_vla_ms": round(res.avg_slow_vla_ms, 3),
@@ -524,8 +612,35 @@ def export_v4_trace_json(res: V4EpisodeResult, out_path: Path) -> Path:
     return out_path
 
 
+def _shade_status_intervals(
+    ax: plt.Axes,
+    t_arr: np.ndarray,
+    statuses: List[str],
+    target_status: str,
+    color: str,
+    alpha: float,
+    label: str,
+) -> None:
+    """Shade contiguous time spans matching `target_status` on a timeline axis."""
+    if len(t_arr) == 0 or len(statuses) != len(t_arr):
+        return
+    labeled = False
+    in_span = False
+    t_start = 0.0
+    for idx, st in enumerate(statuses):
+        if st == target_status and not in_span:
+            in_span = True
+            t_start = float(t_arr[idx])
+        elif st != target_status and in_span:
+            ax.axvspan(t_start, float(t_arr[idx]), color=color, alpha=alpha, label=None if labeled else label)
+            labeled = True
+            in_span = False
+    if in_span:
+        ax.axvspan(t_start, float(t_arr[-1]), color=color, alpha=alpha, label=None if labeled else label)
+
+
 def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
-    """Render a 4-panel V4 Fast-Slow navigation summary dashboard."""
+    """Render a 4-panel V4 Fast-Slow navigation summary dashboard with Watchdog outage shading."""
     matplotlib.use("Agg", force=True)
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -559,7 +674,6 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
                 label="4D Moving AGV Patrol" if i == 0 else None,
             )
 
-    # Plot slow-system VLA local waypoint ribbons (every 2nd decision for clarity)
     for idx, (pose, act) in enumerate(zip(res.slow_poses, res.slow_actions)):
         if idx % 2 != 0:
             continue
@@ -583,7 +697,9 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
             zorder=4,
         )
 
-    ax2d.plot(res.states[:, 0], res.states[:, 1], "-", color="#D62728", linewidth=2.0, label="Rover Executed Path", zorder=5)
+    ax2d.plot(
+        res.states[:, 0], res.states[:, 1], "-", color="#D62728", linewidth=2.0, label="Rover Executed Path", zorder=5
+    )
     if np.any(res.cbf_intervened):
         ax2d.scatter(
             res.states[res.cbf_intervened, 0],
@@ -602,7 +718,7 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
     ax2d.grid(True, linestyle=":", alpha=0.5)
     ax2d.set_xlabel("X (m)")
     ax2d.set_ylabel("Y (m)")
-    ax2d.set_title(f"V4 Fast-Slow Navigation ({res.label} | {res.backend.upper()} -> MPPI+CBF)")
+    ax2d.set_title(f"V4 Fast-Slow ({res.label} | {res.async_mode} | {res.backend.upper()} -> MPPI+CBF)")
     ax2d.legend(loc="upper left", fontsize=7.5, framealpha=0.88)
 
     # 2. Top-Right: 2x2 Mosaic of FPV Keyframes seen by Slow VLA
@@ -640,8 +756,14 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
     h2, l2 = ax_g.get_legend_handles_labels()
     ax_clr.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=7.5, framealpha=0.88)
 
-    # 4. Bottom-Right: Control Commands & Slow-Loop Replan Ticks
+    # 4. Bottom-Right: Control Commands, Slow-Loop Cadence & Watchdog Outage Windows
     ax_cmd = fig.add_subplot(2, 2, 4)
+    _shade_status_intervals(
+        ax_cmd, res.t, res.watchdog_states, WatchdogStatus.STALE_DEGRADED, "#FFD580", 0.28, "Watchdog Degraded"
+    )
+    _shade_status_intervals(
+        ax_cmd, res.t, res.watchdog_states, WatchdogStatus.FAILED_SAFE_STOP, "#E6A8B8", 0.36, "Watchdog Safe-Stop"
+    )
     a_lat = res.u_safe[:, 0] * res.u_safe[:, 1]
     ax_cmd.plot(res.t, res.u_safe[:, 0], color="#1F77B4", linewidth=1.7, label="v_cmd (m/s)")
     ax_cmd.plot(res.t, res.u_safe[:, 1], color="#D62728", linewidth=1.5, label="omega_cmd (rad/s)")
@@ -670,8 +792,8 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
             f"Min Clearance: {res.min_clearance_m:.3f} m (Col: {res.collision_steps})",
             f"Path: {res.path_length_m:.2f} m | Goal Err: {res.final_goal_err_m:.3f} m",
             f"Fast Ctrl: {res.avg_fast_ctrl_ms:.2f} ms ({1000.0/max(res.avg_fast_ctrl_ms, 1e-6):.0f} Hz)",
-            f"Slow VLA: {res.avg_slow_vla_ms:.1f} ms | Parse: {res.vla_parse_rate:.0%}",
-            f"CBF Active: {res.cbf_interventions} / {len(res.t)} steps",
+            f"Slow VLA: {res.avg_slow_vla_ms:.1f} ms | Mode: {res.async_mode}",
+            f"WD Deg/Stop: {res.watchdog_degraded_steps}/{res.watchdog_estop_steps} | CBF: {res.cbf_interventions}",
         ]
     )
     ax_cmd.text(
@@ -681,21 +803,190 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
         transform=ax_cmd.transAxes,
         ha="left",
         va="bottom",
-        fontsize=7.8,
+        fontsize=7.6,
         bbox=dict(boxstyle="round,pad=0.35", fc="white", ec="#CCCCCC", alpha=0.92),
     )
     ax_cmd.set_xlabel("Time (s)")
     ax_cmd.set_ylabel("Command / Accel")
-    ax_cmd.set_title("Fast-System Control Commands & Slow-System Replan Cadence")
+    ax_cmd.set_title("Fast-System Control Commands, Slow Cadence & Watchdog")
     ax_cmd.grid(True, linestyle=":", alpha=0.5)
-    ax_cmd.legend(loc="upper right", fontsize=7.5, framealpha=0.88)
+    ax_cmd.legend(loc="upper right", fontsize=7.2, framealpha=0.88)
 
-    fig.suptitle(f"3DGS + VLA Fast-Slow Closed-Loop Navigation  |  Task: {res.instruction[:92]}...", fontsize=10.5, y=0.985)
+    fig.suptitle(
+        f"3DGS + VLA Fast-Slow Closed-Loop Navigation  |  Task: {res.instruction[:92]}...",
+        fontsize=10.5,
+        y=0.985,
+    )
     fig.subplots_adjust(left=0.06, right=0.97, top=0.93, bottom=0.07, wspace=0.22, hspace=0.26)
     fig.savefig(save_path)
     plt.close(fig)
     print(f"[V4 Dashboard] Saved: {save_path.resolve()}")
     return save_path
+
+
+def run_monte_carlo_benchmark(
+    num_episodes: int = 6,
+    scene_name: str = "warehouse",
+    vla_cfg: Optional[VLAConfig] = None,
+    controller_name: str = "mppi",
+    use_cbf: bool = True,
+    async_mode: str = "sim_delayed",
+    sim_latency_s: float = 0.40,
+    dynamic_obstacles: bool = True,
+    renderer_backend: str = "auto",
+    seed_base: int = 100,
+    out_dir: Path = Path("outputs"),
+) -> dict:
+    """Run randomized multi-seed Monte-Carlo robustness evaluation for industrial safety metrics."""
+    print(
+        f"\n=== V4 Monte-Carlo Stress Benchmark ({num_episodes} episodes | scene={scene_name} | "
+        f"ctrl={controller_name} | cbf={use_cbf} | mode={async_mode} | latency={sim_latency_s:.2f}s | dyn={dynamic_obstacles}) ==="
+    )
+    rng = np.random.default_rng(seed_base)
+    results: List[V4EpisodeResult] = []
+    vcfg_base = vla_cfg if vla_cfg is not None else VLAConfig(backend="mock")
+    shared_vla = VLAPlanner(cfg=vcfg_base, scene_name=scene_name) if vcfg_base.backend == "local_hf" else None
+
+    for i in range(num_episodes):
+        ep_seed = seed_base + i
+        unmapped_n = int(rng.integers(0, 2))
+        jitter = (
+            float(rng.uniform(-0.15, 0.15)),
+            float(rng.uniform(-0.15, 0.15)),
+            float(rng.uniform(-0.20, 0.20)),
+        )
+        phase = float(rng.uniform(0.0, 10.0))
+        acfg = AsyncRuntimeConfig(
+            mode=async_mode,
+            slow_period_s=vcfg_base.slow_period_s,
+            sim_latency_s=sim_latency_s,
+            seed=ep_seed,
+        )
+        ep_vcfg = VLAConfig(
+            backend=vcfg_base.backend,
+            api_url=vcfg_base.api_url,
+            api_key=vcfg_base.api_key,
+            model_name=vcfg_base.model_name,
+            lora_path=vcfg_base.lora_path,
+            slow_period_s=vcfg_base.slow_period_s,
+            mock_noise_std=vcfg_base.mock_noise_std,
+            mock_hallucination_prob=vcfg_base.mock_hallucination_prob,
+            mock_seed=ep_seed,
+        )
+        res = run_v4_episode(
+            scene_name=scene_name,
+            vla_cfg=ep_vcfg,
+            async_cfg=acfg,
+            controller_name=controller_name,
+            use_cbf=use_cbf,
+            dynamic_obstacles=dynamic_obstacles,
+            dyn_phase_offset=phase,
+            unmapped_count=unmapped_n,
+            unmapped_seed=ep_seed,
+            init_jitter=jitter,
+            renderer_backend=renderer_backend,
+            shared_vla=shared_vla,
+            label=f"MC-{i + 1:02d} (seed={ep_seed}, unmap={unmapped_n})",
+            verbose=True,
+        )
+        results.append(res)
+
+    min_clrs = np.array([r.min_clearance_m for r in results], dtype=np.float64)
+    path_lens = np.array([r.path_length_m for r in results], dtype=np.float64)
+    fast_hz = np.array([1000.0 / max(r.avg_fast_ctrl_ms, 1e-6) for r in results], dtype=np.float64)
+    vla_lat = np.array([r.avg_slow_vla_ms for r in results], dtype=np.float64)
+
+    summary = {
+        "num_episodes": num_episodes,
+        "scene": scene_name,
+        "controller": controller_name,
+        "use_cbf": use_cbf,
+        "vla_backend": vcfg_base.backend,
+        "vla_model": vcfg_base.model_name,
+        "lora_path": vcfg_base.lora_path,
+        "async_mode": async_mode,
+        "sim_latency_s": sim_latency_s,
+        "dynamic_obstacles": dynamic_obstacles,
+        "success_count": int(sum(r.success for r in results)),
+        "success_rate": float(np.mean([1.0 if r.success else 0.0 for r in results])),
+        "zero_collision_rate": float(np.mean([1.0 if r.collision_steps == 0 else 0.0 for r in results])),
+        "total_collision_steps": int(sum(r.collision_steps for r in results)),
+        "min_clearance_worst_m": float(np.min(min_clrs)),
+        "min_clearance_p05_m": float(np.percentile(min_clrs, 5)),
+        "mean_path_length_m": float(np.mean(path_lens)),
+        "mean_fast_hz": float(np.mean(fast_hz)),
+        "mean_vla_latency_ms": float(np.mean(vla_lat)),
+        "watchdog_estop_episodes": int(sum(1 for r in results if r.watchdog_estop_steps > 0)),
+        "episodes": [
+            {
+                "label": r.label,
+                "success": r.success,
+                "reason_stop": r.reason_stop,
+                "path_length_m": round(r.path_length_m, 3),
+                "min_clearance_m": round(r.min_clearance_m, 4),
+                "collision_steps": r.collision_steps,
+                "cbf_interventions": r.cbf_interventions,
+                "reanchored_count": r.reanchored_count,
+                "watchdog_estop_steps": r.watchdog_estop_steps,
+            }
+            for r in results
+        ],
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / "v4_monte_carlo_summary.json"
+    json_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # 2-panel industrial robustness summary figure
+    matplotlib.use("Agg", force=True)
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), dpi=130)
+    x_idx = np.arange(1, num_episodes + 1)
+
+    ax0 = axes[0]
+    bar_cols = ["#2CA02C" if r.collision_steps == 0 else "#D62728" for r in results]
+    ax0.bar(x_idx, min_clrs, color=bar_cols, alpha=0.85, edgecolor="#222222", linewidth=0.7, label="Episode Min Clearance (m)")
+    ax0.axhline(0.10, color="#FF8C00", linestyle=":", linewidth=1.3, label="Tight Margin (0.10 m)")
+    ax0.axhline(0.0, color="#D62728", linestyle="--", linewidth=1.3, label="Collision Boundary (0 m)")
+    ax0.set_xticks(x_idx)
+    ax0.set_xticklabels([f"EP{i}" for i in x_idx])
+    ax0.set_ylabel("Min Obstacle Clearance (m)")
+    ax0.set_title(
+        f"Per-Episode Safety Margin (Zero-Col: {summary['zero_collision_rate']:.0%}, Worst: {summary['min_clearance_worst_m']:.3f} m)"
+    )
+    ax0.grid(True, axis="y", linestyle=":", alpha=0.5)
+    ax0.legend(loc="upper right", fontsize=8.0, framealpha=0.90)
+
+    ax1 = axes[1]
+    p_cols = ["#1F77B4" if r.success else "#9467BD" for r in results]
+    ax1.bar(x_idx, path_lens, color=p_cols, alpha=0.85, edgecolor="#222222", linewidth=0.7, label="Executed Path Length (m)")
+    ax1.axhline(summary["mean_path_length_m"], color="#333333", linestyle="--", linewidth=1.2, label=f"Mean ({summary['mean_path_length_m']:.2f} m)")
+    ax1.set_xticks(x_idx)
+    ax1.set_xticklabels([f"EP{i}" for i in x_idx])
+    ax1.set_ylabel("Path Length (m)")
+    ax1.set_title(
+        f"Mission Completion (Success: {summary['success_count']}/{num_episodes}, Mean Fast Loop: {summary['mean_fast_hz']:.0f} Hz)"
+    )
+    ax1.grid(True, axis="y", linestyle=":", alpha=0.5)
+    ax1.legend(loc="upper right", fontsize=8.0, framealpha=0.90)
+
+    fig.suptitle(
+        f"V4 Monte-Carlo Robustness ({scene_name} | {async_mode} latency={sim_latency_s:.2f}s | DynAGV={dynamic_obstacles})",
+        fontsize=11.0,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    png_path = out_dir / "v4_monte_carlo_summary.png"
+    fig.savefig(png_path)
+    plt.close(fig)
+
+    print(
+        f"\n[Monte-Carlo Summary] Success={summary['success_count']}/{num_episodes} "
+        f"({summary['success_rate']:.0%}) | Zero-Col={summary['zero_collision_rate']:.0%} "
+        f"(total_col_steps={summary['total_collision_steps']}) | "
+        f"WorstClr={summary['min_clearance_worst_m']:.4f}m | P05Clr={summary['min_clearance_p05_m']:.4f}m | "
+        f"MeanHz={summary['mean_fast_hz']:.0f}Hz | EStopEps={summary['watchdog_estop_episodes']}"
+    )
+    print(f"[Monte-Carlo Saved] {png_path.resolve()} | {json_path.resolve()}")
+    return summary
 
 
 def run_cbf_safety_ablation(
@@ -705,7 +996,6 @@ def run_cbf_safety_ablation(
 ) -> List[V4EpisodeResult]:
     """Strict single-variable M4-2 ablation: Zero-Shot Hallucinating VLA with CBF-QP ON vs OFF."""
     print("\n=== M4-2 Strict Single-Variable Ablation: Imperfect Zero-Shot VLA (CBF-QP ON vs OFF) ===")
-    # Identical noisy + hallucinating VLA seed, identical LQR fast tracker, ONLY `use_cbf` varies!
     cfg_noisy_on = VLAConfig(backend="mock", mock_noise_std=0.22, mock_hallucination_prob=0.28, mock_seed=2026)
     cfg_noisy_off = VLAConfig(backend="mock", mock_noise_std=0.22, mock_hallucination_prob=0.28, mock_seed=2026)
     cfg_mppi_on = VLAConfig(backend="mock", mock_noise_std=0.22, mock_hallucination_prob=0.28, mock_seed=2026)
@@ -738,12 +1028,10 @@ def run_cbf_safety_ablation(
         label="Noisy-VLA + GPU-MPPI + CBF-QP (ON)",
     )
 
-    # Render strict single-variable comparison chart
     matplotlib.use("Agg", force=True)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), dpi=130)
 
-    # Left: Trajectories on 2D map
     ax0 = axes[0]
     _draw_2d_gaussians(ax0, res_mppi_on.obstacles_2d, alpha_scale=0.55)
     ax0.plot(res_lqr_off.states[:, 0], res_lqr_off.states[:, 1], "--", color="#D62728", linewidth=1.8, label="Noisy-VLA + LQR (CBF OFF)")
@@ -760,7 +1048,6 @@ def run_cbf_safety_ablation(
     ax0.set_title("Executed Trajectories under Noisy / Hallucinating VLA")
     ax0.legend(loc="upper left", fontsize=8.0, framealpha=0.90)
 
-    # Right: Minimum obstacle clearance curves
     ax1 = axes[1]
     ax1.plot(res_lqr_off.t, res_lqr_off.clearance, "--", color="#D62728", linewidth=1.7, label=f"Noisy-VLA + LQR (CBF OFF) [Col={res_lqr_off.collision_steps}]")
     ax1.plot(res_lqr_on.t, res_lqr_on.clearance, "-", color="#FF7F0E", linewidth=1.7, label=f"Noisy-VLA + LQR + CBF-QP (ON) [Col={res_lqr_on.collision_steps}]")
@@ -781,7 +1068,7 @@ def run_cbf_safety_ablation(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="V4 Fast-Slow (3DGS + VLA + MPPI/CBF-QP) Closed-Loop Runner")
+    parser = argparse.ArgumentParser(description="V4 Fast-Slow (3DGS + Async VLA + Watchdog + MPPI/CBF-QP) Runner")
     parser.add_argument("--ply", type=str, default=None, help="Optional real 3DGS .ply scene path")
     parser.add_argument("--scene", type=str, default="warehouse", choices=["warehouse", "courtyard"])
     parser.add_argument("--instruction", type=str, default=None, help="Natural-language multi-step mission")
@@ -790,6 +1077,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vla-model", type=str, default="Qwen/Qwen2.5-VL-7B-Instruct")
     parser.add_argument("--lora-path", type=str, default=None, help="Optional M4-3 LoRA adapter directory")
     parser.add_argument("--slow-period", type=float, default=0.64, help="Slow VLA period in seconds")
+    parser.add_argument("--async-mode", type=str, default="sync", choices=["sync", "threaded", "sim_delayed"])
+    parser.add_argument("--sim-latency", type=float, default=0.0, help="Artificial slow-VLA delay (s) for sim_delayed")
+    parser.add_argument(
+        "--sim-outage",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("T0", "T1"),
+        help="Optional outage window [T0, T1] seconds to stress-test Watchdog fail-safe & recovery",
+    )
     parser.add_argument("--mock-noise", type=float, default=0.0, help="Mock VLA waypoint Gaussian noise std (m)")
     parser.add_argument("--mock-hallucination", type=float, default=0.0, help="Mock VLA hallucination rate [0,1]")
     parser.add_argument("--controller", type=str, default="mppi", choices=["mppi", "lqr"])
@@ -802,28 +1099,56 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--align-ground", action="store_true", help="Auto RANSAC ground leveling for --ply")
     parser.add_argument("--voxel-size", type=float, default=None, help="3D voxel downsample size for --ply")
     parser.add_argument("--ablation", action="store_true", help="Run M4-2 CBF-QP ON vs OFF single-variable ablation")
+    parser.add_argument("--monte-carlo", type=int, default=0, help="Run N-episode randomized Monte-Carlo stress bench")
+    parser.add_argument("--out-dir", type=Path, default=Path("outputs"), help="Directory for output plots & JSON reports")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    vcfg = VLAConfig(
+        backend=args.vla_backend,
+        api_url=args.vla_url,
+        model_name=args.vla_model,
+        lora_path=args.lora_path,
+        slow_period_s=args.slow_period,
+        mock_noise_std=args.mock_noise,
+        mock_hallucination_prob=args.mock_hallucination,
+    )
     if args.ablation:
-        run_cbf_safety_ablation(scene_name=args.scene, renderer_backend=args.renderer)
+        run_cbf_safety_ablation(
+            scene_name=args.scene,
+            renderer_backend=args.renderer,
+            out_png=args.out_dir / "v4_cbf_ablation.png",
+        )
+    elif args.monte_carlo > 0:
+        run_monte_carlo_benchmark(
+            num_episodes=args.monte_carlo,
+            scene_name=args.scene,
+            vla_cfg=vcfg,
+            controller_name=args.controller,
+            use_cbf=not args.no_cbf,
+            async_mode=args.async_mode,
+            sim_latency_s=args.sim_latency,
+            dynamic_obstacles=args.dynamic_obstacles,
+            renderer_backend=args.renderer,
+            out_dir=args.out_dir,
+        )
     else:
-        vcfg = VLAConfig(
-            backend=args.vla_backend,
-            api_url=args.vla_url,
-            model_name=args.vla_model,
-            lora_path=args.lora_path,
+        outage_win = (float(args.sim_outage[0]), float(args.sim_outage[1])) if args.sim_outage else None
+        acfg = AsyncRuntimeConfig(
+            mode=args.async_mode,
             slow_period_s=args.slow_period,
-            mock_noise_std=args.mock_noise,
-            mock_hallucination_prob=args.mock_hallucination,
+            sim_latency_s=args.sim_latency,
+            sim_outage_window=outage_win,
+            watchdog=WatchdogConfig(),
         )
         run_v4_episode(
             ply_path=args.ply,
             scene_name=args.scene,
             instruction=args.instruction,
             vla_cfg=vcfg,
+            async_cfg=acfg,
             controller_name=args.controller,
             use_cbf=not args.no_cbf,
             dynamic_obstacles=args.dynamic_obstacles,
@@ -833,6 +1158,6 @@ if __name__ == "__main__":
             renderer_backend=args.renderer,
             align_ground=args.align_ground,
             voxel_size=args.voxel_size,
-            save_dashboard=Path("outputs") / "v4_closed_loop_summary.png",
-            save_trace_json=Path("outputs") / "v4_closed_loop_trace.json",
+            save_dashboard=args.out_dir / "v4_closed_loop_summary.png",
+            save_trace_json=args.out_dir / "v4_closed_loop_trace.json",
         )

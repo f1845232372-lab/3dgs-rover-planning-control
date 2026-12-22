@@ -48,3 +48,53 @@ python v4_closed_loop.py --vla-backend remote_api --vla-url http://127.0.0.1:800
 ```bash
 python v4_closed_loop.py --renderer gsplat --vla-backend remote_api --ply data/real_scenes/room_aligned_full.ply
 ```
+
+## 4. M4-3：专家数据自动采集 + LoRA SFT + DAgger 闭环纠偏
+```bash
+# Step A: 自动采集 3,000~10,000 条图文-局部航点专家数据（默认落盘 data/vla_dataset/）
+python collect_expert_data.py --mode expert --num-episodes 40 --scenes warehouse courtyard \
+    --renderer gsplat --out-dir data/vla_dataset
+
+# Step B: 先做纯 Python 数据完整性校验，再在 4090 上启动 BF16 + LoRA SFT 微调
+# （端侧轻量部署可把 --model-id 改为 Qwen/Qwen2.5-VL-3B-Instruct）
+python remote_4090/train_vla_lora.py --dry-run \
+    --data-root data/vla_dataset --train-jsonl data/vla_dataset/train.jsonl --val-jsonl data/vla_dataset/val.jsonl
+CUDA_VISIBLE_DEVICES=0 python remote_4090/train_vla_lora.py \
+    --model-id Qwen/Qwen2.5-VL-7B-Instruct \
+    --data-root data/vla_dataset \
+    --train-jsonl data/vla_dataset/train.jsonl \
+    --val-jsonl data/vla_dataset/val.jsonl \
+    --out-dir checkpoints/qwen25vl_7b_sft_lora
+
+# Step C: DAgger 第 1 轮（用 SFT-VLA 在 CBF-QP 护栏下跑闭环，自动采集偏差纠偏样本并合并）
+python collect_expert_data.py --mode dagger --dagger-round 1 --num-episodes 15 \
+    --vla-backend local_hf --lora-path checkpoints/qwen25vl_7b_sft_lora \
+    --renderer gsplat --out-dir data/vla_dataset
+CUDA_VISIBLE_DEVICES=0 python remote_4090/train_vla_lora.py \
+    --resume-lora checkpoints/qwen25vl_7b_sft_lora \
+    --data-root data/vla_dataset \
+    --train-jsonl data/vla_dataset/train_dagger_r1.jsonl \
+    --val-jsonl data/vla_dataset/val.jsonl \
+    --out-dir checkpoints/qwen25vl_7b_dagger_r1
+
+# Step D: 异步快慢系统 + Monte-Carlo 压测（严格单变量对比 Zero-Shot vs SFT vs DAgger 及 CBF ON/OFF）
+python v4_closed_loop.py --renderer gsplat --vla-backend local_hf \
+    --lora-path checkpoints/qwen25vl_7b_dagger_r1 \
+    --async-mode threaded --monte-carlo 20 --dynamic-obstacles
+```
+
+## 5. 一键全自动断点续跑流水线（推荐在 `tmux` 中后台运行）
+将 `Zero-Shot 基线 -> 专家采数 -> LoRA SFT -> DAgger R1 -> 最终单变量消融 + 报告图` 串联为一条命令（默认端侧轻量 `3B` 约 1~1.3 小时；支持断点续跑，设 `FORCE=1` 可强制重跑）：
+```bash
+tmux new -s m4
+cd ~/3dgs-rover-planning-control
+git pull origin main
+# 默认跑 Qwen2.5-VL-3B-Instruct（GPU 0）
+GPU_ID=0 bash remote_4090/run_m4_pipeline.sh 2>&1 | tee outputs/m4_pipeline.log
+# 若改跑 Qwen2.5-VL-7B-Instruct（约 2~2.5 小时）：
+# GPU_ID=0 MODEL_ID=Qwen/Qwen2.5-VL-7B-Instruct bash remote_4090/run_m4_pipeline.sh 2>&1 | tee outputs/m4_pipeline_7b.log
+```
+按 `Ctrl+B` 再按 `D` 离开后台（`tmux attach -t m4` 重连查看）。完成后从本机拉回报告与图表：
+```powershell
+scp -r fujiachen@100.83.149.114:~/3dgs-rover-planning-control/outputs/m4_ablation D:\运控学习\outputs\
+```

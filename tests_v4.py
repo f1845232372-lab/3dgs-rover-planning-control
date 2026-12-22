@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import shutil
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from async_vla_runtime import (
+    AsyncRuntimeConfig,
+    AsyncSlowPlanner,
+    SensorFrame,
+    WatchdogConfig,
+    WatchdogStatus,
+    reanchor_delayed_action,
+)
+from collect_expert_data import collect_expert_dataset, extract_future_arc_waypoints, label_semantic_action
 from gaussian_scene import (
     GaussianScene,
     align_scene_to_ground,
@@ -172,9 +183,143 @@ def test_m4_2_vla_json_and_coords() -> None:
     print("  [PASS] VLA coordinate transforms, JSON sanitizer & semantic parser verified.")
 
 
+def test_async_reanchor_and_watchdog() -> None:
+    print("\n--- [Test 5/6] Async VLA Re-Anchoring, Delayed/Threaded Modes & Watchdog ---")
+    # 1. Re-anchoring drops already-passed waypoints and keeps remaining ones in current ego frame
+    pose_req = np.array([1.0, 1.0, 0.0], dtype=np.float64)
+    pose_now = np.array([2.2, 1.0, 0.0], dtype=np.float64)
+    orig_ego = np.array([[0.5, 0.0], [1.0, 0.1], [1.8, 0.2], [2.4, 0.0]], dtype=np.float64)
+    orig_world = ego_to_world_waypoints(pose_req, orig_ego)
+    from vla_planner import VLAAction
+
+    delayed_act = VLAAction(
+        waypoints_ego=orig_ego,
+        waypoints_world=orig_world,
+        semantic_action="MOVE_FORWARD",
+        target_speed=0.8,
+        parse_ok=True,
+    )
+    re_act = reanchor_delayed_action(delayed_act, pose_now, min_forward_m=0.12)
+    # Only world x=2.8 and x=3.4 remain >= 0.12m ahead of x=2.2
+    assert len(re_act.waypoints_ego) == 2
+    assert np.allclose(re_act.waypoints_ego[:, 0], [0.6, 1.2], atol=1e-6)
+    assert np.allclose(re_act.waypoints_world[:, 0], [2.8, 3.4], atol=1e-6)
+
+    # All-passed case falls back to short forward hold (never reverse)
+    pose_far = np.array([5.0, 1.0, 0.0], dtype=np.float64)
+    re_far = reanchor_delayed_action(delayed_act, pose_far, min_forward_m=0.12)
+    assert len(re_far.waypoints_ego) >= 1 and float(np.all(re_far.waypoints_ego[:, 0] > -1e-6))
+
+    # 2. sim_delayed + outage window Watchdog state machine: HEALTHY -> STALE_DEGRADED -> FAILED_SAFE_STOP -> HEALTHY
+    dummy_rgb = np.full((36, 48, 3), 128, dtype=np.uint8)
+    vla = VLAPlanner(cfg=VLAConfig(backend="mock"), scene_name="warehouse", goal_xy=(12.6, 8.6))
+    vla.reset_mission("Pass Gate 1 and reach goal.")
+    acfg = AsyncRuntimeConfig(
+        mode="sim_delayed",
+        slow_period_s=0.5,
+        sim_latency_s=0.4,
+        sim_outage_window=(1.2, 5.6),
+        watchdog=WatchdogConfig(stale_warn_s=1.0, hard_timeout_s=2.4, max_consecutive_failures=4),
+    )
+    planner = AsyncSlowPlanner(vla, cfg=acfg)
+    statuses = []
+    delivered_t = []
+    for k in range(200):  # 0.00 -> 7.96 s
+        t = k * 0.04
+        pose = np.array([1.2 + 0.1 * (t if t < 1.5 else 1.5), 1.4, 0.8], dtype=np.float64)
+        frame = SensorFrame(timestamp_s=t, pose_belief=pose, v_act=0.2, omega_act=0.0, rgb_uint8=dummy_rgb)
+        act, st, is_new = planner.step(frame, "Pass Gate 1 and reach goal.")
+        statuses.append(st)
+        if is_new and act is not None:
+            delivered_t.append(t)
+
+    assert WatchdogStatus.HEALTHY in statuses
+    assert WatchdogStatus.STALE_DEGRADED in statuses
+    assert WatchdogStatus.FAILED_SAFE_STOP in statuses
+    # Must recover back to HEALTHY after outage ends at t=5.6s
+    assert statuses[-1] == WatchdogStatus.HEALTHY, f"Did not recover: final={statuses[-1]}"
+    assert any(0.36 <= td <= 0.44 for td in delivered_t), f"Expected first delayed delivery near 0.4s, got {delivered_t[:3]}"
+    planner.close()
+
+    # 3. Non-blocking threaded mode sanity check
+    vla_t = VLAPlanner(cfg=VLAConfig(backend="mock"), scene_name="warehouse", goal_xy=(12.6, 8.6))
+    t_planner = AsyncSlowPlanner(vla_t, cfg=AsyncRuntimeConfig(mode="threaded", slow_period_s=0.4))
+    got_threaded = False
+    for k in range(15):
+        t = k * 0.04
+        frame = SensorFrame(
+            timestamp_s=t, pose_belief=np.array([1.2, 1.4, 1.0]), v_act=0.0, omega_act=0.0, rgb_uint8=dummy_rgb
+        )
+        act, _, is_new = t_planner.step(frame, "Pass Gate 1 and reach goal.")
+        if is_new and act is not None:
+            got_threaded = True
+            break
+        time.sleep(0.02)
+    t_planner.wait_for_inflight(timeout_s=1.0)
+    if not got_threaded:
+        frame = SensorFrame(
+            timestamp_s=0.60, pose_belief=np.array([1.2, 1.4, 1.0]), v_act=0.0, omega_act=0.0, rgb_uint8=dummy_rgb
+        )
+        act, _, is_new = t_planner.step(frame, "Pass Gate 1 and reach goal.")
+        got_threaded = bool(is_new and act is not None)
+    t_planner.close()
+    assert got_threaded, "Threaded AsyncSlowPlanner failed to deliver a plan"
+    print("  [PASS] Re-anchoring, sim_delayed Watchdog recovery & threaded mode verified.")
+
+
+def test_m4_3_collector_and_trainer_dry_run() -> None:
+    print("\n--- [Test 6/6] M4-3 Waypoint Labeling + Mini Expert Dataset + Trainer Validation ---")
+    # Verify exact arc-length ego waypoint extraction along a straight +X path
+    xs = np.linspace(0.0, 4.0, 41)
+    xy = np.column_stack([xs, np.zeros_like(xs)])
+    pose = np.array([0.0, 0.0, 0.0])
+    wps = extract_future_arc_waypoints(xy, 0, pose, offsets_m=(0.55, 1.10, 1.65, 2.20))
+    assert np.allclose(wps[:, 0], [0.55, 1.10, 1.65, 2.20], atol=1e-6)
+    assert np.allclose(wps[:, 1], 0.0, atol=1e-6)
+
+    sa_fwd, _, _ = label_semantic_action(wps, v_act=0.8, rem_dist_m=3.5)
+    sa_stop, spd_stop, _ = label_semantic_action(wps, v_act=0.05, rem_dist_m=0.2)
+    assert sa_fwd == "MOVE_FORWARD" and sa_stop == "STOP" and spd_stop == 0.0
+
+    # Mini 2-episode expert generation & trainer validator check (cleaned up immediately)
+    tmp_dir = Path("data") / "_test_vla_mini"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    try:
+        train_p, val_p, stats = collect_expert_dataset(
+            out_dir=tmp_dir,
+            scenes=["courtyard"],
+            num_episodes=2,
+            img_width=192,
+            img_height=144,
+            sample_stride=25,
+            dynamic_obstacles=False,
+            max_unmapped=0,
+            val_ratio=0.5,
+            seed=77,
+        )
+        assert stats["train_episodes"] == 1 and stats["val_episodes"] == 1
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "remote_4090"))
+        from train_vla_lora import validate_dataset
+
+        report = validate_dataset(tmp_dir, train_p, val_p)
+        assert report["train"]["json_parse_rate"] == 1.0
+        assert report["val"]["json_parse_rate"] == 1.0
+        assert report["episode_overlap"] == [], f"Leakage detected: {report['episode_overlap']}"
+        print(
+            f"  Mini dataset OK: train={report['train']['count']} val={report['val']['count']} "
+            f"overlap={report['episode_overlap']}"
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    print("  [PASS] M4-3 collector labels, episode-disjoint split & trainer dry-run verified.")
+
+
 if __name__ == "__main__":
     test_m4_1_ply_and_ground_alignment()
     test_m4_1_large_voxel_downsample()
     test_m4_1_gsplat_renderer()
     test_m4_2_vla_json_and_coords()
-    print("\nALL M4-1 & M4-2 UNIT TESTS PASSED!")
+    test_async_reanchor_and_watchdog()
+    test_m4_3_collector_and_trainer_dry_run()
+    print("\nALL V4 UNIT & INTEGRATION TESTS PASSED!")

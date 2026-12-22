@@ -642,8 +642,18 @@ class VLAPlanner:
         eff_ang = float(np.clip(bearing_ego, -1.30, 1.30))
         sem_act = "MOVE_FORWARD"
         reason_extra = "corridor ahead is clear"
+        out_of_fov = abs(bearing_ego) > 1.30
 
-        if depth_frame is not None:
+        if out_of_fov:
+            # Subgoal lies sharply to flank or behind rover (e.g. post-outage or dead-end pocket):
+            # execute explicit re-orientation turn rather than walking away down a forward-visible dead end.
+            eff_ang = float(np.clip(bearing_ego, -1.35, 1.35))
+            self._last_steer_sign = 1.0 if eff_ang >= 0.0 else -1.0
+            sem_act = "TURN_LEFT" if eff_ang >= 0.0 else "TURN_RIGHT"
+            reason_extra = (
+                f"re-orienting toward out-of-FOV subgoal {subgoal_name} ({np.degrees(bearing_ego):+.0f}deg)"
+            )
+        elif depth_frame is not None:
             h, w = depth_frame.shape
             r0, r1 = int(0.32 * h), int(0.72 * h)
             band = depth_frame[r0:r1, :].astype(np.float64)
@@ -712,7 +722,9 @@ class VLAPlanner:
 
         # Smooth local lookahead arc spanning up to min(max_lookahead_m, dist_sg)
         horizon_dist = min(self.cfg.max_lookahead_m, max(0.85, dist_sg))
-        if center_m < 1.30 and abs(eff_ang) < 0.35:
+        if out_of_fov:
+            horizon_dist = min(horizon_dist, 1.25)
+        elif center_m < 1.30 and abs(eff_ang) < 0.35:
             horizon_dist = min(horizon_dist, max(0.80, center_m))
         n_wp = max(3, self.cfg.num_waypoints)
         fracs = np.linspace(1.0 / n_wp, 1.0, n_wp)
