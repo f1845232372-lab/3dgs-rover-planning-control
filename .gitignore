@@ -7,9 +7,15 @@ venv/
 env/
 *.egg-info/
 
-# Generated simulation outputs & large 3DGS point clouds
+# Generated simulation outputs, large 3DGS point clouds, datasets & model checkpoints
 outputs/
+data/
+checkpoints/
 *.ply
+*.pt
+*.pth
+*.safetensors
+*.mp4
 
 # IDE / OS files
 .vscode/

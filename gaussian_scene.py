@@ -201,6 +201,101 @@ def normalize_quaternions(q: np.ndarray) -> np.ndarray:
     return q / np.maximum(norms, 1e-12)
 
 
+def quat_multiply(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product of (w, x, y, z) quaternions with broadcasting support."""
+    q1 = np.asarray(q1, dtype=np.float64)
+    q2 = np.asarray(q2, dtype=np.float64)
+    w1, x1, y1, z1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
+    w2, x2, y2, z2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
+    out = np.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        axis=-1,
+    )
+    norms = np.linalg.norm(out, axis=-1, keepdims=True)
+    return out / np.maximum(norms, 1e-12)
+
+
+def rot_mat_to_quat(R: np.ndarray) -> np.ndarray:
+    """Convert a single (3, 3) proper rotation matrix to unit quaternion (w, x, y, z)."""
+    R = np.asarray(R, dtype=np.float64)
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = 2.0 * np.sqrt(max(tr + 1.0, 1e-12))
+        w = 0.25 * s
+        x = (R[2, 1] - R[1, 2]) / s
+        y = (R[0, 2] - R[2, 0]) / s
+        z = (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * np.sqrt(max(1.0 + R[0, 0] - R[1, 1] - R[2, 2], 1e-12))
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * np.sqrt(max(1.0 + R[1, 1] - R[0, 0] - R[2, 2], 1e-12))
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = 2.0 * np.sqrt(max(1.0 + R[2, 2] - R[0, 0] - R[1, 1], 1e-12))
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([w, x, y, z], dtype=np.float64)
+    return q / max(float(np.linalg.norm(q)), 1e-12)
+
+
+def _rotation_between_vectors(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+    """Compute minimal-angle (3, 3) rotation matrix aligning unit vector v_from -> v_to."""
+    a = np.asarray(v_from, dtype=np.float64)
+    b = np.asarray(v_to, dtype=np.float64)
+    a = a / max(float(np.linalg.norm(a)), 1e-12)
+    b = b / max(float(np.linalg.norm(b)), 1e-12)
+    c = float(np.clip(np.dot(a, b), -1.0, 1.0))
+    if c > 1.0 - 1e-9:
+        return np.eye(3, dtype=np.float64)
+    if c < -1.0 + 1e-9:
+        # 180-degree flip about any axis orthogonal to a
+        ortho = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(a[0]) > 0.9:
+            ortho = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        axis = np.cross(a, ortho)
+        axis /= max(float(np.linalg.norm(axis)), 1e-12)
+        K = np.array(
+            [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]],
+            dtype=np.float64,
+        )
+        return np.eye(3, dtype=np.float64) + 2.0 * (K @ K)
+
+    v = np.cross(a, b)
+    s = float(np.linalg.norm(v))
+    K = np.array(
+        [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + K + (K @ K) * ((1.0 - c) / max(s * s, 1e-12))
+
+
+@dataclass
+class GroundAlignmentInfo:
+    """Diagnostics returned by automatic RANSAC ground-plane leveling."""
+
+    rotation: np.ndarray       # (3, 3) world alignment rotation matrix
+    translation: np.ndarray    # (3,) translation applied after rotation & scaling
+    scale_factor: float        # Metric scale applied before alignment
+    plane_normal: np.ndarray   # (3,) detected floor normal in input coordinates
+    tilt_deg: float            # Corrected tilt angle relative to +Z (degrees)
+    inlier_count: int          # Floor inlier Gaussian count
+    inlier_ratio: float        # Fraction of candidate floor points on the fitted plane
+
+
 def quats_to_rot_mats(q: np.ndarray) -> np.ndarray:
     """Convert (N, 4) unit quaternions (w, x, y, z) to (N, 3, 3) rotation matrices."""
     q = normalize_quaternions(q)
@@ -596,11 +691,400 @@ def create_warehouse_3dgs_scene(seed: int = 42) -> GaussianScene:
     )
 
 
-def load_3dgs_ply(ply_path: str | Path, max_gaussians: Optional[int] = None) -> GaussianScene:
+def voxel_downsample_scene(
+    scene: GaussianScene,
+    voxel_size: float = 0.05,
+    min_opacity: float = 0.05,
+    max_scale: Optional[float] = None,
+    max_per_voxel: int = 1,
+    max_gaussians: Optional[int] = None,
+) -> GaussianScene:
+    """Spatially uniform 3D voxel downsampling for large real-world 3DGS scenes (500k~1.5M+).
+
+    Unlike naive top-k opacity truncation (which concentrates points in one textured corner),
+    3D voxel reduction preserves uniform wall/floor/obstacle coverage across the whole scene
+    in O(N log N) vectorized NumPy operations.
+    """
+    n_in = len(scene.means)
+    if n_in == 0:
+        return scene
+
+    keep_mask = scene.opacities >= min_opacity
+    if max_scale is not None:
+        keep_mask &= np.max(scene.scales, axis=1) <= max_scale
+    if not np.any(keep_mask):
+        return GaussianScene(
+            means=np.empty((0, 3), dtype=np.float64),
+            scales=np.empty((0, 3), dtype=np.float64),
+            rotations=np.empty((0, 4), dtype=np.float64),
+            opacities=np.empty((0,), dtype=np.float64),
+            colors=np.empty((0, 3), dtype=np.float64),
+        )
+
+    means = scene.means[keep_mask]
+    scales = scene.scales[keep_mask]
+    rots = scene.rotations[keep_mask]
+    opacs = scene.opacities[keep_mask]
+    cols = scene.colors[keep_mask]
+
+    if voxel_size > 0.0 and len(means) > 1:
+        origin = np.min(means, axis=0)
+        q = np.floor((means - origin) / voxel_size).astype(np.int64)
+        # Pack (qx, qy, qz) into a 64-bit integer key if spans fit in 20 bits (~52 km at 5 cm)
+        q_max = np.max(q, axis=0)
+        if np.all(q_max < (1 << 20)):
+            keys = (q[:, 0] << 40) | (q[:, 1] << 20) | q[:, 2]
+            order = np.lexsort((-opacs, keys))
+            keys_sorted = keys[order]
+            is_new = np.empty(len(keys_sorted), dtype=bool)
+            is_new[0] = True
+            is_new[1:] = keys_sorted[1:] != keys_sorted[:-1]
+        else:
+            # Fallback for extreme outlier spans: lexsort directly on 3 coordinates + opacity
+            order = np.lexsort((-opacs, q[:, 2], q[:, 1], q[:, 0]))
+            q_sorted = q[order]
+            is_new = np.empty(len(q_sorted), dtype=bool)
+            is_new[0] = True
+            is_new[1:] = np.any(q_sorted[1:] != q_sorted[:-1], axis=1)
+
+        if max_per_voxel <= 1:
+            sel = order[is_new]
+        else:
+            # Vectorized rank-within-voxel check
+            idx_range = np.arange(len(order), dtype=np.int64)
+            group_start = np.maximum.accumulate(np.where(is_new, idx_range, 0))
+            rank = idx_range - group_start
+            sel = order[rank < max_per_voxel]
+
+        means = means[sel]
+        scales = scales[sel]
+        rots = rots[sel]
+        opacs = opacs[sel]
+        cols = cols[sel]
+
+    if max_gaussians is not None and len(means) > max_gaussians:
+        top_idx = np.argpartition(opacs, -max_gaussians)[-max_gaussians:]
+        means = means[top_idx]
+        scales = scales[top_idx]
+        rots = rots[top_idx]
+        opacs = opacs[top_idx]
+        cols = cols[top_idx]
+
+    return GaussianScene(
+        means=means,
+        scales=scales,
+        rotations=rots,
+        opacities=opacs,
+        colors=cols,
+    )
+
+
+def align_scene_to_ground(
+    scene: GaussianScene,
+    min_opacity: float = 0.25,
+    ransac_iters: int = 320,
+    inlier_thresh: float = 0.045,
+    scale_factor: float = 1.0,
+    up_hint: Optional[Tuple[float, float, float]] = None,
+    shift_xy_to_positive: bool = False,
+    seed: int = 42,
+) -> Tuple[GaussianScene, GroundAlignmentInfo]:
+    """Automatically level a tilted/arbitrary-orientation 3DGS scene onto the Z=0 ground plane.
+
+    Handles real COLMAP / 3DGS .ply exports that are tilted, Y-down, or offset from Z=0:
+    1. Applies optional metric `scale_factor`.
+    2. Detects the dominant flat floor plane via batched RANSAC + one-sidedness & room-span scoring.
+    3. Refines the floor normal via SVD on inliers, rotates BOTH Gaussian `means` and `rotations`
+       (exact Hamilton quaternion composition), and shifts the fitted floor to Z = 0.0 m.
+    """
+    means = scene.means.astype(np.float64) * float(scale_factor)
+    scales = scene.scales.astype(np.float64) * float(scale_factor)
+    rots = normalize_quaternions(scene.rotations.astype(np.float64))
+    opacs = scene.opacities.astype(np.float64)
+    cols = scene.colors.astype(np.float64)
+
+    if len(means) < 10:
+        info = GroundAlignmentInfo(
+            rotation=np.eye(3),
+            translation=np.zeros(3),
+            scale_factor=float(scale_factor),
+            plane_normal=np.array([0.0, 0.0, 1.0]),
+            tilt_deg=0.0,
+            inlier_count=len(means),
+            inlier_ratio=1.0,
+        )
+        return GaussianScene(means, scales, rots, opacs, cols), info
+
+    # Filter out low-opacity floaters and extreme spatial outliers
+    max_s = np.max(scales, axis=1)
+    min_s = np.min(scales, axis=1)
+    valid = (opacs >= min_opacity) & (max_s <= 2.5 * max(1.0, abs(scale_factor)))
+    if int(np.sum(valid)) < 30:
+        valid = opacs >= np.percentile(opacs, 30)
+
+    pts_valid = means[valid]
+    lo_b = np.percentile(pts_valid, 1.0, axis=0)
+    hi_b = np.percentile(pts_valid, 99.0, axis=0)
+    in_core = np.all((pts_valid >= lo_b) & (pts_valid <= hi_b), axis=1)
+    pts_core = pts_valid[in_core] if int(np.sum(in_core)) >= 30 else pts_valid
+
+    # Prefer flat disc-like splats (typical of floor/wall surfaces in 3DGS) as RANSAC seeds
+    flat_mask = (min_s[valid] / np.maximum(max_s[valid], 1e-6)) < 0.45
+    if int(np.sum(in_core)) >= 30:
+        flat_core = pts_valid[in_core & flat_mask]
+    else:
+        flat_core = pts_valid[flat_mask]
+
+    cand_pts = flat_core if len(flat_core) >= 120 else pts_core
+    rng = np.random.default_rng(seed)
+    max_eval = 18000
+    if len(cand_pts) > max_eval:
+        idx_sub = rng.choice(len(cand_pts), size=max_eval, replace=False)
+        eval_pts = cand_pts[idx_sub]
+    else:
+        eval_pts = cand_pts
+
+    if len(pts_core) > max_eval:
+        core_eval = pts_core[rng.choice(len(pts_core), size=max_eval, replace=False)]
+    else:
+        core_eval = pts_core
+
+    up_vec = None
+    if up_hint is not None:
+        up_vec = np.asarray(up_hint, dtype=np.float64)
+        up_vec = up_vec / max(float(np.linalg.norm(up_vec)), 1e-12)
+
+    # Generate candidate plane normals & offsets from batched random 3-point triplets + PCA/axes
+    n_eval = len(eval_pts)
+    tri_idx = rng.integers(0, n_eval, size=(ransac_iters, 3))
+    p0 = eval_pts[tri_idx[:, 0]]
+    p1 = eval_pts[tri_idx[:, 1]]
+    p2 = eval_pts[tri_idx[:, 2]]
+    normals_tri = np.cross(p1 - p0, p2 - p0)
+    norms = np.linalg.norm(normals_tri, axis=1)
+    good_tri = norms > 1e-4
+    normals_list = []
+    offsets_list = []
+    if np.any(good_tri):
+        n_good = normals_tri[good_tri] / norms[good_tri, None]
+        d_good = np.einsum("ij,ij->i", n_good, p0[good_tri])
+        normals_list.append(n_good)
+        offsets_list.append(d_good)
+
+    # Add PCA principal axes (room height is usually the smallest-variance axis) + canonical axes
+    centered = core_eval - np.mean(core_eval, axis=0)
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    extra_normals = np.vstack([vt, np.eye(3, dtype=np.float64)])
+    if up_vec is not None:
+        extra_normals = np.vstack([extra_normals, up_vec[None, :]])
+    for n_ax in extra_normals:
+        proj_ax = eval_pts @ n_ax
+        for q_pct in (2.0, 5.0, 10.0, 90.0, 95.0, 98.0):
+            normals_list.append(n_ax[None, :])
+            offsets_list.append(np.array([float(np.percentile(proj_ax, q_pct))]))
+
+    cand_normals = np.vstack(normals_list)
+    cand_offsets = np.concatenate(offsets_list)
+
+    best_score = -1.0
+    best_n = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    best_d = 0.0
+    best_inliers = 0
+
+    for n_vec, d_val in zip(cand_normals, cand_offsets):
+        if up_vec is not None:
+            dot_up = float(np.dot(n_vec, up_vec))
+            if abs(dot_up) < 0.65:
+                continue
+            if dot_up < 0.0:
+                n_vec = -n_vec
+                d_val = -d_val
+
+        proj_e = eval_pts @ n_vec
+        inlier_mask = np.abs(proj_e - d_val) <= inlier_thresh
+        n_in = int(np.sum(inlier_mask))
+        if n_in < 20:
+            continue
+
+        # Check one-sidedness on the whole scene core: a real floor lies at the bottom boundary
+        proj_c = core_eval @ n_vec
+        frac_above = float(np.mean(proj_c >= d_val - inlier_thresh))
+        frac_below = float(np.mean(proj_c <= d_val + inlier_thresh))
+
+        if up_vec is not None:
+            # With an explicit up hint, floor must have the scene predominantly above it
+            one_sided = frac_above
+            if one_sided < 0.65:
+                continue
+        else:
+            # Flip normal so scene lies predominantly on the +n side
+            if frac_below > frac_above:
+                n_vec = -n_vec
+                d_val = -d_val
+                one_sided = frac_below
+                proj_c = -proj_c
+            else:
+                one_sided = frac_above
+            if one_sided < 0.72:
+                continue
+
+        # Rooms are typically shorter vertically than horizontally -> compact span along floor normal
+        span_n = max(float(np.percentile(proj_c, 96) - np.percentile(proj_c, 4)), 0.25)
+        # Measure 2D footprint spread of inliers on the plane (floor covers a broad 2D area)
+        in_pts = eval_pts[inlier_mask]
+        cov_in = np.cov(in_pts.T) if len(in_pts) > 3 else np.eye(3)
+        eig_in = np.sort(np.maximum(np.linalg.eigvalsh(cov_in), 0.0))
+        area_proxy = float(np.sqrt(eig_in[1] * eig_in[2]) + 0.1)
+
+        # Combine inlier support, 2D planar area, one-sidedness, and vertical compactness
+        score = float(n_in) * (one_sided ** 2) * (area_proxy ** 0.35) / (span_n ** 0.55)
+        if score > best_score:
+            best_score = score
+            best_n = n_vec.copy()
+            best_d = float(d_val)
+            best_inliers = n_in
+
+    # Refine winning floor plane using SVD least-squares on all core inliers
+    proj_all = eval_pts @ best_n
+    inlier_mask = np.abs(proj_all - best_d) <= inlier_thresh
+    if int(np.sum(inlier_mask)) >= 10:
+        in_pts = eval_pts[inlier_mask]
+        centroid = np.mean(in_pts, axis=0)
+        _, _, vt_in = np.linalg.svd(in_pts - centroid, full_matrices=False)
+        refined_n = vt_in[-1]
+        if float(np.dot(refined_n, best_n)) < 0.0:
+            refined_n = -refined_n
+        best_n = refined_n / max(float(np.linalg.norm(refined_n)), 1e-12)
+        best_d = float(np.dot(best_n, centroid))
+        best_inliers = int(np.sum(np.abs(eval_pts @ best_n - best_d) <= inlier_thresh))
+
+    # Ensure normal points toward the interior bulk of the scene (+Z up)
+    if up_vec is not None:
+        if float(np.dot(best_n, up_vec)) < 0.0:
+            best_n = -best_n
+            best_d = -best_d
+    elif float(np.median(core_eval @ best_n)) < best_d:
+        best_n = -best_n
+        best_d = -best_d
+
+    target_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    R_align = _rotation_between_vectors(best_n, target_up)
+    q_align = rot_mat_to_quat(R_align)
+
+    means_rot = means @ R_align.T
+    rots_aligned = quat_multiply(q_align, rots)
+
+    # Shift Z so the fitted floor sits cleanly at z = 0.0 m
+    in_z = (eval_pts[inlier_mask] @ R_align.T)[:, 2] if np.any(inlier_mask) else (means_rot[:, 2])
+    floor_z = float(np.median(in_z))
+    trans = np.array([0.0, 0.0, -floor_z], dtype=np.float64)
+    if shift_xy_to_positive:
+        core_rot = core_eval @ R_align.T
+        min_xy = np.percentile(core_rot[:, :2], 2.0, axis=0)
+        trans[0] = 0.5 - float(min_xy[0])
+        trans[1] = 0.5 - float(min_xy[1])
+
+    means_aligned = means_rot + trans[None, :]
+    tilt_deg = float(np.degrees(np.arccos(np.clip(float(np.dot(best_n, target_up)), -1.0, 1.0))))
+    info = GroundAlignmentInfo(
+        rotation=R_align,
+        translation=trans,
+        scale_factor=float(scale_factor),
+        plane_normal=best_n,
+        tilt_deg=tilt_deg,
+        inlier_count=best_inliers,
+        inlier_ratio=float(best_inliers / max(len(eval_pts), 1)),
+    )
+    return GaussianScene(means_aligned, scales, rots_aligned, opacs, cols), info
+
+
+def estimate_navigable_bounds(
+    scene: GaussianScene,
+    z_min: float = 0.05,
+    z_max: float = 1.25,
+    min_opacity: float = 0.25,
+    margin: float = 0.4,
+    percentile_clip: float = 1.0,
+) -> Tuple[float, float, float, float]:
+    """Compute robust XY map bounds ignoring distant COLMAP sky/background floaters."""
+    mask = (
+        (scene.opacities >= min_opacity)
+        & (scene.means[:, 2] >= z_min)
+        & (scene.means[:, 2] <= z_max)
+    )
+    pts = scene.means[mask, :2] if int(np.sum(mask)) >= 20 else scene.means[:, :2]
+    if len(pts) == 0:
+        return (0.0, 10.0, 0.0, 10.0)
+    lo = np.percentile(pts, percentile_clip, axis=0) - margin
+    hi = np.percentile(pts, 100.0 - percentile_clip, axis=0) + margin
+    return (float(lo[0]), float(hi[0]), float(lo[1]), float(hi[1]))
+
+
+def save_3dgs_ply(scene: GaussianScene, ply_path: str | Path) -> Path:
+    """Export a GaussianScene to a standard binary_little_endian 3DGS .ply file."""
+    path = Path(ply_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = len(scene.means)
+
+    sh_c0 = 0.28209479177387814
+    f_dc = (np.clip(scene.colors, 0.0, 1.0) - 0.5) / sh_c0
+    opac_clamped = np.clip(scene.opacities, 1e-5, 1.0 - 1e-5)
+    opac_logit = np.log(opac_clamped / (1.0 - opac_clamped))
+    log_scales = np.log(np.maximum(scene.scales, 1e-6))
+    rots = normalize_quaternions(scene.rotations)
+
+    prop_names = [
+        "x", "y", "z",
+        "f_dc_0", "f_dc_1", "f_dc_2",
+        "opacity",
+        "scale_0", "scale_1", "scale_2",
+        "rot_0", "rot_1", "rot_2", "rot_3",
+    ]
+    dtype = np.dtype([(name, "<f4") for name in prop_names])
+    arr = np.empty(n, dtype=dtype)
+    arr["x"] = scene.means[:, 0].astype(np.float32)
+    arr["y"] = scene.means[:, 1].astype(np.float32)
+    arr["z"] = scene.means[:, 2].astype(np.float32)
+    arr["f_dc_0"] = f_dc[:, 0].astype(np.float32)
+    arr["f_dc_1"] = f_dc[:, 1].astype(np.float32)
+    arr["f_dc_2"] = f_dc[:, 2].astype(np.float32)
+    arr["opacity"] = opac_logit.astype(np.float32)
+    arr["scale_0"] = log_scales[:, 0].astype(np.float32)
+    arr["scale_1"] = log_scales[:, 1].astype(np.float32)
+    arr["scale_2"] = log_scales[:, 2].astype(np.float32)
+    arr["rot_0"] = rots[:, 0].astype(np.float32)
+    arr["rot_1"] = rots[:, 1].astype(np.float32)
+    arr["rot_2"] = rots[:, 2].astype(np.float32)
+    arr["rot_3"] = rots[:, 3].astype(np.float32)
+
+    header = [
+        "ply",
+        "format binary_little_endian 1.0",
+        f"element vertex {n}",
+    ] + [f"property float {name}" for name in prop_names] + ["end_header\n"]
+
+    with path.open("wb") as f:
+        f.write("\n".join(header).encode("ascii"))
+        arr.tofile(f)
+    return path
+
+
+def load_3dgs_ply(
+    ply_path: str | Path,
+    max_gaussians: Optional[int] = None,
+    min_opacity: float = 0.0,
+    voxel_size: Optional[float] = None,
+    auto_align_ground: bool = False,
+    scale_factor: float = 1.0,
+    up_hint: Optional[Tuple[float, float, float]] = None,
+    return_align_info: bool = False,
+) -> GaussianScene | Tuple[GaussianScene, Optional[GroundAlignmentInfo]]:
     """Parse a standard 3DGS .ply file (binary_little_endian or ascii) without extra deps.
 
-    Standard 3DGS properties:
-    x, y, z, opacity (logit), scale_0..2 (log-scale), rot_0..3, f_dc_0..2 (SH DC color).
+    Supports large real-world 3DGS scenes (500k~1.5M+ Gaussians) with optional:
+    - `auto_align_ground`: RANSAC floor leveling & Z=0 shifting.
+    - `voxel_size`: spatially uniform 3D voxel downsampling (preferred over top-k truncation).
+    - `max_gaussians`: optional hard budget cap after voxel downsampling.
     """
     path = Path(ply_path)
     with path.open("rb") as f:
@@ -626,6 +1110,8 @@ def load_3dgs_ply(ply_path: str | Path, max_gaussians: Optional[int] = None) -> 
                 if in_vertex:
                     vertex_count = int(tokens[2])
             elif tokens[0] == "property" and in_vertex:
+                if tokens[1] == "list":
+                    raise ValueError(f"Unsupported list property in vertex element: {line}")
                 props.append((tokens[1], tokens[2]))
 
         ply_to_np = {
@@ -635,12 +1121,23 @@ def load_3dgs_ply(ply_path: str | Path, max_gaussians: Optional[int] = None) -> 
             "float64": "f8",
             "uchar": "u1",
             "uint8": "u1",
+            "char": "i1",
+            "int8": "i1",
+            "short": "i2",
+            "int16": "i2",
+            "ushort": "u2",
+            "uint16": "u2",
             "int": "i4",
             "int32": "i4",
+            "uint": "u4",
+            "uint32": "u4",
         }
 
         if fmt == "binary_little_endian":
             dtype = np.dtype([(name, "<" + ply_to_np[ptype]) for ptype, name in props])
+            data = np.fromfile(f, dtype=dtype, count=vertex_count)
+        elif fmt == "binary_big_endian":
+            dtype = np.dtype([(name, ">" + ply_to_np[ptype]) for ptype, name in props])
             data = np.fromfile(f, dtype=dtype, count=vertex_count)
         elif fmt == "ascii":
             rows = []
@@ -680,16 +1177,54 @@ def load_3dgs_ply(ply_path: str | Path, max_gaussians: Optional[int] = None) -> 
     colors = np.column_stack([_get("f_dc_0"), _get("f_dc_1"), _get("f_dc_2")]) * sh_c0 + 0.5
     colors = np.clip(colors, 0.0, 1.0)
 
-    if max_gaussians is not None and len(means) > max_gaussians:
-        # Keep highest-opacity Gaussians when downsampling large scenes
-        top_idx = np.argpartition(opacities, -max_gaussians)[-max_gaussians:]
-        means = means[top_idx]
-        scales = scales[top_idx]
-        rots = rots[top_idx]
-        opacities = opacities[top_idx]
-        colors = colors[top_idx]
+    scene = GaussianScene(means=means, scales=scales, rotations=rots, opacities=opacities, colors=colors)
 
-    return GaussianScene(means=means, scales=scales, rotations=rots, opacities=opacities, colors=colors)
+    align_info: Optional[GroundAlignmentInfo] = None
+    if auto_align_ground:
+        scene, align_info = align_scene_to_ground(
+            scene,
+            scale_factor=scale_factor,
+            up_hint=up_hint,
+        )
+    elif scale_factor != 1.0:
+        scene = GaussianScene(
+            means=scene.means * float(scale_factor),
+            scales=scene.scales * float(scale_factor),
+            rotations=scene.rotations,
+            opacities=scene.opacities,
+            colors=scene.colors,
+        )
+
+    if voxel_size is not None and voxel_size > 0.0:
+        scene = voxel_downsample_scene(
+            scene,
+            voxel_size=voxel_size,
+            min_opacity=min_opacity,
+            max_gaussians=max_gaussians,
+        )
+    else:
+        if min_opacity > 0.0:
+            keep = scene.opacities >= min_opacity
+            scene = GaussianScene(
+                means=scene.means[keep],
+                scales=scene.scales[keep],
+                rotations=scene.rotations[keep],
+                opacities=scene.opacities[keep],
+                colors=scene.colors[keep],
+            )
+        if max_gaussians is not None and len(scene.means) > max_gaussians:
+            top_idx = np.argpartition(scene.opacities, -max_gaussians)[-max_gaussians:]
+            scene = GaussianScene(
+                means=scene.means[top_idx],
+                scales=scene.scales[top_idx],
+                rotations=scene.rotations[top_idx],
+                opacities=scene.opacities[top_idx],
+                colors=scene.colors[top_idx],
+            )
+
+    if return_align_info:
+        return scene, align_info
+    return scene
 
 
 def project_to_2d_obstacles(

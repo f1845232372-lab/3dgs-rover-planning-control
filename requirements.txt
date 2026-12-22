@@ -3,4 +3,11 @@ scipy>=1.10
 matplotlib>=3.7
 pillow>=9.0
 torch>=2.0
+requests>=2.28
+# Optional on Linux CUDA 4090 for 500k~1.5M real 3DGS scenes & Qwen2.5-VL:
+# gsplat>=1.0.0
+# transformers>=4.49.0
+# accelerate>=0.34.0
+# peft>=0.13.0
+# qwen-vl-utils>=0.0.8
 

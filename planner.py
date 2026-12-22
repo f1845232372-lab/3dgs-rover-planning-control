@@ -232,6 +232,7 @@ def smooth_and_parameterize(
     a_lat_max: float = 0.9,
     v_start: float = 0.0,
     init_heading: Optional[float] = None,
+    v_end: float = 0.0,
 ) -> ReferenceTrajectory:
     """Smooth waypoints with CubicSpline and apply curvature-aware velocity profiling.
 
@@ -274,7 +275,7 @@ def smooth_and_parameterize(
     # 1. Speed ceiling from lateral acceleration limit: v^2 * |kappa| <= a_lat_max
     v_prof = np.minimum(v_max, np.sqrt(a_lat_max / (np.abs(kappa) + 1e-5)))
     v_prof[0] = min(float(v_prof[0]), max(0.0, v_start))
-    v_prof[-1] = 0.0
+    v_prof[-1] = min(float(v_prof[-1]), max(0.0, v_end))
 
     # 2. Forward acceleration pass
     for i in range(1, n_arc):

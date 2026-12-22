@@ -23,6 +23,7 @@ from gaussian_scene import (
     _add_textured_box,
     create_demo_3dgs_scene,
     create_warehouse_3dgs_scene,
+    estimate_navigable_bounds,
     load_3dgs_ply,
     project_to_2d_obstacles,
     rasterize_occupancy_grid,
@@ -184,16 +185,29 @@ def run_simulation(
     use_splat_loc: bool = False,
     dynamic_obstacles: bool = False,
     use_fpv: bool = True,
+    renderer_backend: str = "auto",
+    align_ground: bool = False,
+    voxel_size: Optional[float] = None,
     make_gif: bool = False,
     show: bool = False,
 ) -> Tuple[SimulationLog, Path]:
     """Run the full 3DGS projection -> A* -> spline -> closed-loop tracking pipeline."""
     # 1. Load or generate 3DGS scene
     if ply_path:
-        scene = load_3dgs_ply(ply_path, max_gaussians=15000)
-        x_lo, y_lo = np.min(scene.means[:, :2], axis=0) - 0.5
-        x_hi, y_hi = np.max(scene.means[:, :2], axis=0) + 0.5
-        bounds = (float(x_lo), float(x_hi), float(y_lo), float(y_hi))
+        scene, align_info = load_3dgs_ply(
+            ply_path,
+            max_gaussians=None if renderer_backend == "gsplat" else 60000,
+            voxel_size=voxel_size,
+            auto_align_ground=align_ground,
+            return_align_info=True,
+        )
+        if align_info is not None:
+            print(
+                f"[M4-1 Ground Align] Corrected tilt={align_info.tilt_deg:.2f} deg "
+                f"(inliers={align_info.inlier_count}, ratio={align_info.inlier_ratio:.2%})."
+            )
+        bounds = estimate_navigable_bounds(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, margin=0.4)
+        x_lo, x_hi, y_lo, y_hi = bounds
         start = (float(x_lo + 0.8), float(y_lo + 0.8))
         goal = (float(x_hi - 0.8), float(y_hi - 0.8))
     elif scene_name == "warehouse":
@@ -275,18 +289,23 @@ def run_simulation(
     depth_mapper = None
     localizer = None
     if use_fpv:
+        from gsplat_renderer import GSplatRenderer
         from perception import DepthObstacleMapper
-        from renderer import TorchGaussianRenderer
 
-        renderer = TorchGaussianRenderer(render_scene)
+        renderer = GSplatRenderer(render_scene, backend=renderer_backend)
         depth_mapper = DepthObstacleMapper(renderer.cfg, obstacles_2d, bounds=bounds)
         # Warmup CUDA kernels once so render timing reflects steady-state loop speed
         renderer.render_numpy(np.array([start[0], start[1], float(ref_traj.theta[0])]))
         if use_splat_loc:
-            from localizer import SplatLocLocalizer
+            from localizer import SplatLocConfig, SplatLocLocalizer
 
             # Splat-Loc renders strictly against the KNOWN static map (never cheats with unmapped crates)
-            localizer = SplatLocLocalizer(scene, renderer.cfg, device=str(renderer.device))
+            localizer = SplatLocLocalizer(
+                scene,
+                renderer.cfg,
+                cfg=SplatLocConfig(renderer_backend=renderer_backend),
+                device=str(renderer.device),
+            )
             warmup_obs = renderer.render_numpy(np.array([start[0], start[1], float(ref_traj.theta[0])]))
             localizer.refine_pose(np.array([start[0], start[1], float(ref_traj.theta[0])]), *warmup_obs)
             localizer.num_updates = 0
@@ -797,6 +816,24 @@ def parse_args() -> argparse.Namespace:
         help="Spawn V3 4D moving warehouse obstacles patrolling across the rover corridors",
     )
     parser.add_argument("--no-fpv", action="store_true", help="Disable PyTorch 3DGS first-person rendering")
+    parser.add_argument(
+        "--renderer",
+        type=str,
+        default="auto",
+        choices=["auto", "gsplat", "torch"],
+        help="3DGS renderer backend (auto prefers gsplat on Linux CUDA, falls back to PyTorch)",
+    )
+    parser.add_argument(
+        "--align-ground",
+        action="store_true",
+        help="Automatically level loaded .ply scene onto Z=0 via RANSAC floor detection",
+    )
+    parser.add_argument(
+        "--voxel-size",
+        type=float,
+        default=None,
+        help="Optional 3D voxel downsampling size in meters for large .ply scenes (e.g. 0.05)",
+    )
     parser.add_argument("--animate", action="store_true", help="Save animated GIF (requires Pillow)")
     parser.add_argument("--show", action="store_true", help="Display interactive Matplotlib window")
     return parser.parse_args()
@@ -818,6 +855,9 @@ if __name__ == "__main__":
         use_splat_loc=args.splat_loc,
         dynamic_obstacles=args.dynamic_obstacles,
         use_fpv=not args.no_fpv,
+        renderer_backend=args.renderer,
+        align_ground=args.align_ground,
+        voxel_size=args.voxel_size,
         make_gif=args.animate,
         show=args.show,
     )

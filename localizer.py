@@ -101,6 +101,7 @@ class SplatLocConfig:
     max_corr_xy: float = 0.10       # Per-update trust-region clamp on translation (m)
     max_corr_yaw: float = 0.10      # Per-update trust-region clamp on yaw (rad)
     min_valid_pixels: int = 90      # Skip update if view is mostly sky/occluded
+    renderer_backend: str = "auto"  # "auto" | "gsplat" | "torch"
 
 
 class SplatLocLocalizer:
@@ -131,7 +132,14 @@ class SplatLocLocalizer:
             chunk_size=self.cfg.loc_chunk_size,
         )
         # Render strictly against the KNOWN static map (no god's-eye knowledge of unmapped crates)
-        self.renderer = TorchGaussianRenderer(known_static_scene, cam_cfg=coarse_cam, device=device)
+        from gsplat_renderer import GSplatRenderer
+
+        self.renderer = GSplatRenderer(
+            known_static_scene,
+            cam_cfg=coarse_cam,
+            device=device,
+            backend=self.cfg.renderer_backend,
+        )
         self.device = self.renderer.device
         self.num_updates = 0
         self.num_accepted = 0
