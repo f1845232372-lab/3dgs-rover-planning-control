@@ -318,8 +318,12 @@ def run_v4_episode(
         mppi.compute_control(init_state, 0.0, 0.0, dummy_traj, 0, None, u_prev=(0.0, 0.0))
         mppi.reset()
 
+    # Ensure local HuggingFace VLM weights finish downloading/loading before real-time loop starts
+    vla.warmup()
+
     try:
         for k in range(max_steps):
+            t_step_wall0 = time.perf_counter()
             t_cur = k * dt
             t_dyn = t_cur + dyn_phase_offset
             states_log.append(rover.state.copy())
@@ -478,6 +482,12 @@ def run_v4_episode(
                 success = True
                 reason_stop = "goal_reached"
                 break
+
+            # Real-time RTF=1.0 pacing when running non-blocking threaded VLM inference on fast GPUs
+            if async_planner.mode == "threaded" and vcfg.backend != "mock":
+                remain_s = dt - (time.perf_counter() - t_step_wall0)
+                if remain_s > 0.0:
+                    time.sleep(remain_s)
     finally:
         async_planner.close()
 
@@ -846,6 +856,8 @@ def run_monte_carlo_benchmark(
     results: List[V4EpisodeResult] = []
     vcfg_base = vla_cfg if vla_cfg is not None else VLAConfig(backend="mock")
     shared_vla = VLAPlanner(cfg=vcfg_base, scene_name=scene_name) if vcfg_base.backend == "local_hf" else None
+    if shared_vla is not None:
+        shared_vla.warmup()
 
     for i in range(num_episodes):
         ep_seed = seed_base + i

@@ -851,6 +851,11 @@ class VLAPlanner:
                 subgoal_name=subgoal_name,
             )
 
+    def warmup(self) -> None:
+        """Eagerly load heavy local weights before entering real-time async control loops."""
+        if self.cfg.backend.lower().strip() == "local_hf":
+            self._ensure_local_hf_loaded()
+
     def _ensure_local_hf_loaded(self) -> None:
         if self._hf_model is not None and self._hf_processor is not None:
             return

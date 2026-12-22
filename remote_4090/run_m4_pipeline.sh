@@ -43,7 +43,7 @@ echo "================================================================"
 # Stage 1: Zero-Shot Baseline Monte-Carlo
 if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/zero_shot/v4_monte_carlo_summary.json" ]]; then
     echo ">>> [Stage 1/5] Zero-Shot VLM Baseline (Monte-Carlo x${MC_EPS})"
-    python v4_closed_loop.py \
+    python -u v4_closed_loop.py \
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --renderer gsplat \
@@ -58,7 +58,7 @@ fi
 # Stage 2: Automated Expert Dataset Collection
 if [[ "${FORCE}" == "1" || ! -f "data/vla_dataset/train.jsonl" ]]; then
     echo ">>> [Stage 2/5] Automated Expert Trajectory Collection (${EXPERT_EPS} episodes)"
-    python collect_expert_data.py \
+    python -u collect_expert_data.py \
         --mode expert \
         --num-episodes "${EXPERT_EPS}" \
         --scenes warehouse courtyard \
@@ -71,11 +71,11 @@ fi
 # Stage 3: LoRA SFT + Offline Validation + SFT-VLA Monte-Carlo
 if [[ "${FORCE}" == "1" || ! -f "checkpoints/vla_sft_lora/adapter_config.json" ]]; then
     echo ">>> [Stage 3a/5] Dataset Dry-Run Validation & LoRA SFT Training"
-    python remote_4090/train_vla_lora.py --dry-run \
+    python -u remote_4090/train_vla_lora.py --dry-run \
         --data-root data/vla_dataset \
         --train-jsonl data/vla_dataset/train.jsonl \
         --val-jsonl data/vla_dataset/val.jsonl
-    python remote_4090/train_vla_lora.py \
+    python -u remote_4090/train_vla_lora.py \
         --model-id "${MODEL_ID}" \
         --data-root data/vla_dataset \
         --train-jsonl data/vla_dataset/train.jsonl \
@@ -88,7 +88,7 @@ fi
 
 if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/sft_vla/v4_monte_carlo_summary.json" ]]; then
     echo ">>> [Stage 3b/5] SFT-VLA Closed-Loop Evaluation (Monte-Carlo x${MC_EPS})"
-    python v4_closed_loop.py \
+    python -u v4_closed_loop.py \
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_sft_lora \
@@ -104,7 +104,7 @@ fi
 # Stage 4: DAgger Round 1 Corrective Collection + LoRA Continuation
 if [[ "${FORCE}" == "1" || ! -f "data/vla_dataset/train_dagger_r1.jsonl" ]]; then
     echo ">>> [Stage 4a/5] DAgger Round 1 Collection (${DAGGER_EPS} episodes under CBF-QP shield)"
-    python collect_expert_data.py \
+    python -u collect_expert_data.py \
         --mode dagger \
         --dagger-round 1 \
         --num-episodes "${DAGGER_EPS}" \
@@ -120,7 +120,7 @@ fi
 
 if [[ "${FORCE}" == "1" || ! -f "checkpoints/vla_dagger_r1_lora/adapter_config.json" ]]; then
     echo ">>> [Stage 4b/5] DAgger Round 1 LoRA Continuation Training (lr=5e-5)"
-    python remote_4090/train_vla_lora.py \
+    python -u remote_4090/train_vla_lora.py \
         --model-id "${MODEL_ID}" \
         --resume-lora checkpoints/vla_sft_lora \
         --data-root data/vla_dataset \
@@ -136,7 +136,7 @@ fi
 # Stage 5: Final Single-Variable Safety Ablation (CBF ON vs OFF) + Summary Report
 if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/dagger_vla_cbf_on/v4_monte_carlo_summary.json" ]]; then
     echo ">>> [Stage 5a/5] DAgger-VLA + CBF-QP ON (Monte-Carlo x${MC_EPS})"
-    python v4_closed_loop.py \
+    python -u v4_closed_loop.py \
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_dagger_r1_lora \
@@ -151,7 +151,7 @@ fi
 
 if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/dagger_vla_cbf_off/v4_monte_carlo_summary.json" ]]; then
     echo ">>> [Stage 5b/5] DAgger-VLA + CBF-QP OFF (Monte-Carlo x${MC_EPS})"
-    python v4_closed_loop.py \
+    python -u v4_closed_loop.py \
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_dagger_r1_lora \
@@ -166,7 +166,7 @@ else
 fi
 
 echo ">>> [Stage 5c/5] Generating Final Ablation Report & Comparison Chart"
-python remote_4090/summarize_m4_ablation.py \
+python -u remote_4090/summarize_m4_ablation.py \
     --ablation-dir outputs/m4_ablation \
     --sft-eval checkpoints/vla_sft_lora/eval_metrics.json \
     --dagger-eval checkpoints/vla_dagger_r1_lora/eval_metrics.json
