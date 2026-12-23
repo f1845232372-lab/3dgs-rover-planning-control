@@ -251,9 +251,9 @@ class GSplatRenderer:
         import gsplat
 
         viewmat, K = self._build_viewmat_and_K(pose_t, cam_z, width, height)
-        bg = self.bg.unsqueeze(0)  # (1, 3)
 
-        # gsplat >= 1.0 returns render_colors (1, H, W, 4) for "RGB+ED" (RGB + expected depth)
+        # gsplat >= 1.4 appends a depth channel to `backgrounds` internally under "RGB+ED",
+        # so pass backgrounds=None and composite `self.bg` in differentiable PyTorch below.
         render_out, render_alphas, _ = gsplat.rasterization(
             means=self.means,
             quats=self.quats,
@@ -267,11 +267,15 @@ class GSplatRenderer:
             near_plane=self.cfg.z_near,
             far_plane=self.cfg.z_far,
             render_mode="RGB+ED",
-            backgrounds=torch.cat([bg, torch.zeros((1, 1), dtype=torch.float32, device=self.device)], dim=-1),
+            backgrounds=None,
         )
-        rgb = torch.clamp(render_out[0, :, :, :3], 0.0, 1.0)
-        raw_depth = render_out[0, :, :, 3]
         hit_alpha = torch.clamp(render_alphas[0, :, :, 0], 0.0, 1.0)
+        rgb = torch.clamp(
+            render_out[0, :, :, :3] + (1.0 - hit_alpha).unsqueeze(-1) * self.bg.view(1, 1, 3),
+            0.0,
+            1.0,
+        )
+        raw_depth = render_out[0, :, :, 3]
         depth = torch.where(
             hit_alpha > 0.35,
             raw_depth,
