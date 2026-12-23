@@ -808,12 +808,13 @@ class VLAPlanner:
             ang_sg = np.degrees(wrap_angle(float(np.arctan2(dy, dx)) - float(pose_xyyaw[2])))
             subgoal_desc = f"{active_lm.name} ({active_lm.description}) at dist={d_sg:.2f}m, bearing={ang_sg:+.1f} deg"
 
+        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (no unseen subgoal_desc cue)
         sys_p, usr_p = build_vla_prompts(
             instruction=instruction,
             pose_xyyaw=pose_xyyaw,
             v_act=v_act,
             goal_xy=self.goal_xy,
-            subgoal_desc=subgoal_desc,
+            subgoal_desc=None,
             depth_summary=depth_summary,
             num_waypoints=self.cfg.num_waypoints,
         )
@@ -872,8 +873,9 @@ class VLAPlanner:
         if self.cfg.lora_path:
             from peft import PeftModel
 
-            print(f"[VLA local_hf] Attaching LoRA adapter: {self.cfg.lora_path}")
+            print(f"[VLA local_hf] Attaching and merging LoRA adapter: {self.cfg.lora_path}")
             model = PeftModel.from_pretrained(model, self.cfg.lora_path)
+            model = model.merge_and_unload()
         model.eval()
         self._hf_model = model
 
@@ -899,12 +901,13 @@ class VLAPlanner:
             ang_sg = np.degrees(wrap_angle(float(np.arctan2(dy, dx)) - float(pose_xyyaw[2])))
             subgoal_desc = f"{active_lm.name} ({active_lm.description}) at dist={d_sg:.2f}m, bearing={ang_sg:+.1f} deg"
 
+        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (no unseen subgoal_desc cue)
         sys_p, usr_p = build_vla_prompts(
             instruction=instruction,
             pose_xyyaw=pose_xyyaw,
             v_act=v_act,
             goal_xy=self.goal_xy,
-            subgoal_desc=subgoal_desc,
+            subgoal_desc=None,
             depth_summary=depth_summary,
             num_waypoints=self.cfg.num_waypoints,
         )
@@ -925,7 +928,7 @@ class VLAPlanner:
         inputs = self._hf_processor(text=[prompt_text], images=[pil_img], return_tensors="pt").to(
             self._hf_model.device
         )
-        with torch.no_grad():
+        with torch.inference_mode():
             gen_ids = self._hf_model.generate(
                 **inputs,
                 max_new_tokens=self.cfg.max_tokens,

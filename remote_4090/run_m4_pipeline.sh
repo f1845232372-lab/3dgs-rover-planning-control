@@ -47,7 +47,8 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/zero_shot/v4_monte_carlo_su
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --renderer gsplat \
-        --async-mode threaded \
+        --async-mode sim_delayed \
+        --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
         --dynamic-obstacles \
         --out-dir outputs/m4_ablation/zero_shot
@@ -93,7 +94,8 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/sft_vla/v4_monte_carlo_summ
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_sft_lora \
         --renderer gsplat \
-        --async-mode threaded \
+        --async-mode sim_delayed \
+        --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
         --dynamic-obstacles \
         --out-dir outputs/m4_ablation/sft_vla
@@ -141,7 +143,8 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/dagger_vla_cbf_on/v4_monte_
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_dagger_r1_lora \
         --renderer gsplat \
-        --async-mode threaded \
+        --async-mode sim_delayed \
+        --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
         --dynamic-obstacles \
         --out-dir outputs/m4_ablation/dagger_vla_cbf_on
@@ -156,7 +159,8 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/dagger_vla_cbf_off/v4_monte
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_dagger_r1_lora \
         --renderer gsplat \
-        --async-mode threaded \
+        --async-mode sim_delayed \
+        --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
         --dynamic-obstacles \
         --no-cbf \
