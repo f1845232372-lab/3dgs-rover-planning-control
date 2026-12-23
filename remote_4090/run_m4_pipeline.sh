@@ -12,6 +12,7 @@ export CUDA_VISIBLE_DEVICES="${GPU_ID:-0}"
 
 MODEL_ID="${MODEL_ID:-Qwen/Qwen2.5-VL-3B-Instruct}"
 ENV_NAME="${ENV_NAME:-rover3dgs_v4}"
+RENDERER="${RENDERER:-gsplat}"
 EXPERT_EPS="${EXPERT_EPS:-36}"
 DAGGER_EPS="${DAGGER_EPS:-12}"
 MC_EPS="${MC_EPS:-8}"
@@ -32,6 +33,7 @@ echo "================================================================"
 echo " V4 / M4 One-Command End-to-End Pipeline (RTX 4090)"
 echo "   Repo Root      : ${REPO_ROOT}"
 echo "   Model          : ${MODEL_ID}"
+echo "   Renderer       : ${RENDERER}"
 echo "   CUDA Device    : ${CUDA_VISIBLE_DEVICES}"
 echo "   HF Endpoint    : ${HF_ENDPOINT}"
 echo "   Expert/DAgger  : ${EXPERT_EPS} / ${DAGGER_EPS} episodes"
@@ -46,7 +48,7 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/zero_shot/v4_monte_carlo_su
     python -u v4_closed_loop.py \
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
-        --renderer gsplat \
+        --renderer "${RENDERER}" \
         --async-mode sim_delayed \
         --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
@@ -63,7 +65,7 @@ if [[ "${FORCE}" == "1" || ! -f "data/vla_dataset/train.jsonl" ]]; then
         --mode expert \
         --num-episodes "${EXPERT_EPS}" \
         --scenes warehouse courtyard \
-        --renderer gsplat \
+        --renderer "${RENDERER}" \
         --out-dir data/vla_dataset
 else
     echo ">>> [Stage 2/5] Skipping Expert Collection (data/vla_dataset/train.jsonl exists)"
@@ -93,7 +95,7 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/sft_vla/v4_monte_carlo_summ
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_sft_lora \
-        --renderer gsplat \
+        --renderer "${RENDERER}" \
         --async-mode sim_delayed \
         --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
@@ -114,7 +116,7 @@ if [[ "${FORCE}" == "1" || ! -f "data/vla_dataset/train_dagger_r1.jsonl" ]]; the
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_sft_lora \
-        --renderer gsplat \
+        --renderer "${RENDERER}" \
         --out-dir data/vla_dataset
 else
     echo ">>> [Stage 4a/5] Skipping DAgger Round 1 Collection (train_dagger_r1.jsonl exists)"
@@ -142,7 +144,7 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/dagger_vla_cbf_on/v4_monte_
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_dagger_r1_lora \
-        --renderer gsplat \
+        --renderer "${RENDERER}" \
         --async-mode sim_delayed \
         --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
@@ -158,7 +160,7 @@ if [[ "${FORCE}" == "1" || ! -f "outputs/m4_ablation/dagger_vla_cbf_off/v4_monte
         --vla-backend local_hf \
         --vla-model "${MODEL_ID}" \
         --lora-path checkpoints/vla_dagger_r1_lora \
-        --renderer gsplat \
+        --renderer "${RENDERER}" \
         --async-mode sim_delayed \
         --sim-latency 0.80 \
         --monte-carlo "${MC_EPS}" \
