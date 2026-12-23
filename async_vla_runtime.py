@@ -469,5 +469,5 @@ class AsyncSlowPlanner:
         """Cleanly terminate any in-flight worker thread."""
         self._stop_event.set()
         if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=1.5)
+            self._worker_thread.join(timeout=15.0)
         self._worker_thread = None

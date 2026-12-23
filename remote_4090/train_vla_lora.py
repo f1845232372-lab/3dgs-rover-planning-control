@@ -244,7 +244,8 @@ def train_lora(args: argparse.Namespace) -> None:
         device_map="auto",
     )
     base_model.config.use_cache = False
-    base_model.gradient_checkpointing_enable()
+    base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    base_model.enable_input_require_grads()
 
     if args.resume_lora:
         print(f"[Train] Resuming LoRA adapter for DAgger round: {args.resume_lora}")

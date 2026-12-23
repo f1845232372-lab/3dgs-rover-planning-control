@@ -53,7 +53,7 @@ class VLAConfig:
     model_name: str = "Qwen/Qwen2.5-VL-7B-Instruct"
     lora_path: Optional[str] = None                           # Optional M4-3 PEFT LoRA adapter dir
     timeout_s: float = 25.0
-    max_tokens: int = 256
+    max_tokens: int = 140
     temperature: float = 0.1
     num_waypoints: int = 4
     max_lookahead_m: float = 2.40

@@ -868,10 +868,16 @@ def run_monte_carlo_benchmark(
             float(rng.uniform(-0.20, 0.20)),
         )
         phase = float(rng.uniform(0.0, 10.0))
+        wd_cfg = (
+            WatchdogConfig(stale_warn_s=4.0, hard_timeout_s=7.5, max_consecutive_failures=4)
+            if (vcfg_base.backend == "local_hf" and async_mode == "threaded")
+            else WatchdogConfig()
+        )
         acfg = AsyncRuntimeConfig(
             mode=async_mode,
             slow_period_s=vcfg_base.slow_period_s,
             sim_latency_s=sim_latency_s,
+            watchdog=wd_cfg,
             seed=ep_seed,
         )
         ep_vcfg = VLAConfig(
@@ -1148,12 +1154,17 @@ if __name__ == "__main__":
         )
     else:
         outage_win = (float(args.sim_outage[0]), float(args.sim_outage[1])) if args.sim_outage else None
+        wd_cfg = (
+            WatchdogConfig(stale_warn_s=4.0, hard_timeout_s=7.5, max_consecutive_failures=4)
+            if (args.vla_backend == "local_hf" and args.async_mode == "threaded")
+            else WatchdogConfig()
+        )
         acfg = AsyncRuntimeConfig(
             mode=args.async_mode,
             slow_period_s=args.slow_period,
             sim_latency_s=args.sim_latency,
             sim_outage_window=outage_win,
-            watchdog=WatchdogConfig(),
+            watchdog=wd_cfg,
         )
         run_v4_episode(
             ply_path=args.ply,
