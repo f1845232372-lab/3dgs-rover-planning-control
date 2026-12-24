@@ -55,10 +55,13 @@ from mppi_controller import GPU_MPPIController, MPPIConfig
 from planner import ReferenceTrajectory, plan_astar, shortcut_path, smooth_and_parameterize
 from renderer import CameraConfig
 from vla_planner import (
+    SemanticLandmark,
     VLAConfig,
     VLAPlanner,
+    build_reverse_landmarks,
     build_vla_prompts,
     default_instruction_for_scene,
+    format_subgoal_desc,
     parse_vla_json_response,
     summarize_depth_sectors,
     vla_action_to_local_trajectory,
@@ -81,17 +84,97 @@ INSTRUCTION_TEMPLATES: Dict[str, List[str]] = {
     ],
 }
 
+REVERSE_INSTRUCTION_TEMPLATES: Dict[str, List[str]] = {
+    "warehouse": [
+        "Return from the dispatch bay through Gate 2 in the green wall, weave back through the shelving racks, round the bottom corridor under the blue wall, cross Gate 1 in the red wall, and stop at the starting bay.",
+        "从发货区终点出发，穿过绿墙2号门，经货架区绕行蓝墙下方走廊，再穿过红墙1号门返回起点。",
+    ],
+    "courtyard": [
+        "Return from the northeast corner under the overhead gantry beam, go back around the red partition wall, avoid crates and moving AGVs, and stop at the starting point.",
+        "从庭院东北角出发，经过横梁并绕回红墙后侧，避开木箱和移动障碍物，返回起点。",
+    ],
+}
 
-def _sample_instruction(rng: np.random.Generator, scene_name: str, is_reverse: bool) -> str:
-    if is_reverse:
-        return (
-            "Navigate safely from the current position back toward the opposite corner goal "
-            "while avoiding walls, racks, crates, and moving AGVs."
-            if rng.random() < 0.7
-            else "从当前位置安全返回对角目标点，避开墙壁、货架、临时箱子和移动小车。"
-        )
+GENERIC_INSTRUCTION_TEMPLATES: List[str] = [
+    "Follow the active subgoal cues safely toward the target destination while avoiding walls, crates, and moving obstacles.",
+    "Navigate smoothly through the open corridors to the assigned goal, taking safe detours around unexpected obstacles and patrolling AGVs.",
+    "按照当前语义路标指引安全前往目标点，主动避开墙壁、临时箱子和移动小车。",
+    "沿畅通走廊平滑驶向目标位置，并在遇障时安全绕行。",
+]
+
+
+def _sample_instruction(rng: np.random.Generator, scene_name: str, route_type: str) -> str:
+    if route_type == "reverse":
+        pool = REVERSE_INSTRUCTION_TEMPLATES.get(scene_name, GENERIC_INSTRUCTION_TEMPLATES)
+        return str(pool[int(rng.integers(0, len(pool)))])
+    if route_type == "random":
+        return str(GENERIC_INSTRUCTION_TEMPLATES[int(rng.integers(0, len(GENERIC_INSTRUCTION_TEMPLATES)))])
     pool = INSTRUCTION_TEMPLATES.get(scene_name, [default_instruction_for_scene(scene_name)])
     return str(pool[int(rng.integers(0, len(pool)))])
+
+
+def _build_episode_subgoal_tracker(
+    scene_id: str,
+    route_type: str,
+    instruction: str,
+    goal: Tuple[float, float],
+    base_astar: np.ndarray,
+) -> VLAPlanner:
+    """Create the exact semantic subgoal tracker matching closed-loop Route A inference."""
+    if route_type == "forward":
+        tracker = VLAPlanner(cfg=VLAConfig(backend="mock"), scene_name=scene_id, goal_xy=goal)
+        tracker.reset_mission(instruction)
+        return tracker
+    if route_type == "reverse":
+        return VLAPlanner(
+            cfg=VLAConfig(backend="mock"),
+            scene_name=scene_id,
+            goal_xy=goal,
+            custom_landmarks=build_reverse_landmarks(scene_id, goal),
+        )
+
+    # Random route: coarse static-corridor checkpoints spaced every 3.8 m (no dense A* trajectory leak)
+    lms: List[SemanticLandmark] = []
+    if len(base_astar) >= 2:
+        start_xy = base_astar[0]
+        goal_xy = np.asarray(goal, dtype=np.float64)
+        diffs = np.linalg.norm(np.diff(base_astar, axis=0), axis=1)
+        s_cum = np.concatenate([[0.0], np.cumsum(diffs)])
+        total_s = float(s_cum[-1])
+        s_pos = 3.8
+        while s_pos < total_s - 0.5:
+            px = float(np.interp(s_pos, s_cum, base_astar[:, 0]))
+            py = float(np.interp(s_pos, s_cum, base_astar[:, 1]))
+            pt = np.array([px, py], dtype=np.float64)
+            if (
+                float(np.linalg.norm(pt - start_xy)) > 1.2
+                and float(np.linalg.norm(pt - goal_xy)) > 1.2
+            ):
+                lms.append(
+                    SemanticLandmark(
+                        name="corridor_waypoint",
+                        xy=(px, py),
+                        keywords=("corridor",),
+                        capture_radius=0.95,
+                        description="Intermediate corridor checkpoint along route",
+                    )
+                )
+            s_pos += 3.8
+    lms.append(
+        SemanticLandmark(
+            name="final_goal",
+            xy=goal,
+            keywords=("goal",),
+            capture_radius=0.55,
+            description="Final navigation goal",
+        )
+    )
+    return VLAPlanner(
+        cfg=VLAConfig(backend="mock"),
+        scene_name=scene_id,
+        goal_xy=goal,
+        custom_landmarks=lms,
+    )
 
 
 def _load_scene_bundle(
@@ -143,16 +226,17 @@ def _sample_start_goal(
     xs: np.ndarray,
     ys: np.ndarray,
     robot_radius: float,
-) -> Tuple[Tuple[float, float], Tuple[float, float], bool]:
-    """Mix canonical maze runs with randomized navigable start-goal pairs."""
-    if ep_idx == 0:
-        return canon_start, canon_goal, False
-    if ep_idx == 1:
-        return canon_goal, canon_start, True
+) -> Tuple[Tuple[float, float], Tuple[float, float], str]:
+    """Focus ~67% on canonical forward route, ~17% reverse, ~17% random navigable pairs."""
+    slot = ep_idx % 6
+    if slot in (0, 1, 2, 3):
+        return canon_start, canon_goal, "forward"
+    if slot == 4:
+        return canon_goal, canon_start, "reverse"
 
     free_r, free_c = np.where(~occ_grid)
     if len(free_r) < 10:
-        return canon_start, canon_goal, False
+        return canon_start, canon_goal, "forward"
 
     for _ in range(40):
         i0 = int(rng.integers(0, len(free_r)))
@@ -169,10 +253,10 @@ def _sample_start_goal(
             path = plan_astar(p0, p1, occ_grid, xs, ys)
             arc = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1)))
             if arc >= 4.8:
-                return p0, p1, False
+                return p0, p1, "random"
         except Exception:
             continue
-    return canon_start, canon_goal, False
+    return canon_start, canon_goal, "forward"
 
 
 def extract_future_arc_waypoints(
@@ -251,6 +335,7 @@ def _save_sample_record(
     tgt_speed: float,
     reasoning: str,
     cbf_flag: bool,
+    subgoal_desc: Optional[str] = None,
     jpeg_quality: int = 88,
 ) -> dict:
     img_rel = f"images/{sample_id}.jpg"
@@ -265,6 +350,7 @@ def _save_sample_record(
         pose_xyyaw=pose,
         v_act=v_act,
         goal_xy=goal,
+        subgoal_desc=subgoal_desc,
         depth_summary=depth_sum,
         num_waypoints=len(wps_ego),
     )
@@ -297,6 +383,7 @@ def _save_sample_record(
             "goal": [round(float(goal[0]), 3), round(float(goal[1]), 3)],
             "semantic_action": sem_act,
             "cbf_intervened": bool(cbf_flag),
+            "subgoal_desc": subgoal_desc,
         },
     }
 
@@ -375,13 +462,15 @@ def collect_expert_dataset(
             bundle_cache[s_key] = _load_scene_bundle(s_key, renderer_backend=renderer_backend)
 
     all_episode_records: List[Tuple[int, List[dict]]] = []
+    scene_accepted_counts: Dict[str, int] = {s_key: 0 for s_key in scene_list}
     accepted_eps = 0
     attempt_eps = 0
     max_attempts = max(num_episodes * 3, num_episodes + 4)
     t_all0 = time.perf_counter()
 
     while accepted_eps < num_episodes and attempt_eps < max_attempts:
-        s_key = scene_list[attempt_eps % len(scene_list)]
+        min_cnt = min(scene_accepted_counts.values())
+        s_key = next(s for s in scene_list if scene_accepted_counts[s] == min_cnt)
         ep_seed = seed + attempt_eps * 17
         attempt_eps += 1
 
@@ -389,8 +478,8 @@ def collect_expert_dataset(
         dyn_manager = _make_dyn_manager(scene_id, enable=dynamic_obstacles)
         dyn_phase = float(rng.uniform(0.0, 12.0))
 
-        start, goal, is_rev = _sample_start_goal(
-            rng, accepted_eps // max(len(scene_list), 1), c_start, c_goal, obs_2d, occ_base, xs, ys, rover_cfg.radius
+        start, goal, route_type = _sample_start_goal(
+            rng, scene_accepted_counts[s_key], c_start, c_goal, obs_2d, occ_base, xs, ys, rover_cfg.radius
         )
 
         # Build base plan to place optional unmapped crates along open corridor stretches
@@ -421,11 +510,13 @@ def collect_expert_dataset(
         except Exception:
             continue
 
-        init_yaw = float(ref_traj.theta[0]) + float(rng.uniform(-0.25, 0.25))
+        xy_jit = 0.18 if route_type in ("forward", "reverse") else 0.12
+        yaw_jit = 0.35 if route_type in ("forward", "reverse") else 0.25
+        init_yaw = float(ref_traj.theta[0]) + float(rng.uniform(-yaw_jit, yaw_jit))
         init_state = np.array(
             [
-                start[0] + float(rng.uniform(-0.12, 0.12)),
-                start[1] + float(rng.uniform(-0.12, 0.12)),
+                start[0] + float(rng.uniform(-xy_jit, xy_jit)),
+                start[1] + float(rng.uniform(-xy_jit, xy_jit)),
                 init_yaw,
             ],
             dtype=np.float64,
@@ -519,7 +610,9 @@ def collect_expert_dataset(
 
         # Single-pass rendering ONLY for accepted keyframes
         renderer = GSplatRenderer(render_scene, cam_cfg=cam_cfg, backend=renderer_backend)
-        instruction = _sample_instruction(rng, scene_id, is_rev)
+        instruction = _sample_instruction(rng, scene_id, route_type)
+        lm_tracker = _build_episode_subgoal_tracker(scene_id, route_type, instruction, goal, base_astar)
+        active_lms = [lm_tracker._advance_subgoal(states_arr[t]) for t in range(len(states_arr))]
         ep_records: List[dict] = []
         for k in sample_indices:
             t_cur = k * dt
@@ -533,6 +626,7 @@ def collect_expert_dataset(
             sem_act, tgt_spd, reason = label_semantic_action(
                 wps_ego, vs[k], rem_dist, cbf_intervened=cbf_flags[k], near_hazard=near_hazards[k]
             )
+            sg_desc = format_subgoal_desc(states_arr[k], active_lms[k])
             sid = f"ep{accepted_eps:04d}_k{k:04d}"
             rec = _save_sample_record(
                 img_dir=img_dir,
@@ -553,13 +647,15 @@ def collect_expert_dataset(
                 tgt_speed=tgt_spd,
                 reasoning=reason,
                 cbf_flag=cbf_flags[k],
+                subgoal_desc=sg_desc,
             )
             ep_records.append(rec)
 
         all_episode_records.append((accepted_eps, ep_records))
+        scene_accepted_counts[s_key] += 1
         accepted_eps += 1
         print(
-            f"[Expert EP {accepted_eps}/{num_episodes}] scene={scene_id} unmap={unmap_n} rev={is_rev} | "
+            f"[Expert EP {accepted_eps}/{num_episodes}] scene={scene_id} unmap={unmap_n} route={route_type} | "
             f"steps={len(states_arr)} keyframes={len(ep_records)} goal_err={final_err:.3f}m | backend={renderer.backend}"
         )
 
@@ -626,6 +722,8 @@ def collect_dagger_dataset(
     cam_cfg = CameraConfig(width=img_width, height=img_height)
     base_vcfg = vla_cfg if vla_cfg is not None else VLAConfig(backend="mock", mock_noise_std=0.18, mock_hallucination_prob=0.25)
     shared_vla = VLAPlanner(cfg=base_vcfg) if base_vcfg.backend == "local_hf" else None
+    if shared_vla is not None:
+        shared_vla.warmup()
 
     dagger_records: List[dict] = []
     t0 = time.perf_counter()
@@ -642,7 +740,17 @@ def collect_dagger_dataset(
         global_astar = plan_astar(start, goal, occ_base, xs, ys)
         renderer = GSplatRenderer(base_scene, cam_cfg=cam_cfg, backend=renderer_backend)
         init_yaw = 1.15 if scene_id == "warehouse" else 0.70
-        init_state = np.array([start[0], start[1], init_yaw], dtype=np.float64)
+        init_state = np.array(
+            [
+                start[0] + float(rng.uniform(-0.12, 0.12)),
+                start[1] + float(rng.uniform(-0.12, 0.12)),
+                init_yaw + float(rng.uniform(-0.20, 0.20)),
+            ],
+            dtype=np.float64,
+        )
+        c_init, _, _ = obs_2d.query_clearance_and_grad(init_state[:2], robot_radius=rover_cfg.radius)
+        if c_init < 0.12:
+            init_state = np.array([start[0], start[1], init_yaw], dtype=np.float64)
         rover = DiffDriveRover(init_state, rover_cfg)
 
         ep_vcfg = VLAConfig(
@@ -671,7 +779,7 @@ def collect_dagger_dataset(
         local_traj: Optional[ReferenceTrajectory] = None
         local_start_k = 0
         slow_steps = max(4, int(round(ep_vcfg.slow_period_s / dt)))
-        max_steps = 800
+        max_steps = 1250
         u_prev = (0.0, 0.0)
         last_label_k = -100
         ep_dagger = 0
@@ -734,6 +842,8 @@ def collect_dagger_dataset(
                     )
                     if intervened or dev_m > 0.30:
                         reason = f"DAgger recovery (dev={dev_m:.2f}m): " + reason
+                    active_lm = vla._advance_subgoal(rover.state)
+                    sg_desc = format_subgoal_desc(rover.state, active_lm)
                     sid = f"dagger_r{dagger_round}_ep{ep:03d}_k{k:04d}"
                     rec = _save_sample_record(
                         img_dir=img_dir,
@@ -754,6 +864,7 @@ def collect_dagger_dataset(
                         tgt_speed=tgt_spd,
                         reasoning=reason,
                         cbf_flag=intervened,
+                        subgoal_desc=sg_desc,
                     )
                     dagger_records.append(rec)
                     last_label_k = k

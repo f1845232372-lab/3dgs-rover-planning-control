@@ -34,8 +34,11 @@ from gsplat_renderer import GSplatRenderer, has_gsplat
 from vla_planner import (
     VLAConfig,
     VLAPlanner,
+    build_reverse_landmarks,
     build_vla_prompts,
+    default_instruction_for_scene,
     ego_to_world_waypoints,
+    format_subgoal_desc,
     parse_vla_json_response,
     world_to_ego_waypoints,
 )
@@ -180,6 +183,17 @@ def test_m4_2_vla_json_and_coords() -> None:
 
     sys_p, usr_p = build_vla_prompts("Pass Gate 1 and reach goal.", pose, 0.5, goal_xy=(12.6, 8.6))
     assert "waypoints_ego" in sys_p and "Final goal compass" in usr_p
+
+    # Verify Route A subgoal cue formatting, intermediate connector retention & reverse landmarks
+    lms_en = vla.reset_mission(default_instruction_for_scene("warehouse"))
+    en_names = [lm.name for lm in lms_en]
+    assert "gate_1" in en_names and "zone2_entry" in en_names and "south_corridor" in en_names and "gate_2" in en_names
+    sg_desc = format_subgoal_desc(pose, lms_en[0])
+    assert sg_desc is not None and "gate_1" in sg_desc and "bearing=" in sg_desc
+    _, usr_sg = build_vla_prompts("Pass Gate 1.", pose, 0.5, goal_xy=(12.6, 8.6), subgoal_desc=sg_desc)
+    assert "Current active subgoal cue:" in usr_sg and "gate_1" in usr_sg
+    rev_lms = build_reverse_landmarks("warehouse", (1.2, 1.4))
+    assert rev_lms[0].name == "gate_2" and rev_lms[-1].name == "start_goal" and rev_lms[-1].xy == (1.2, 1.4)
     print("  [PASS] VLA coordinate transforms, JSON sanitizer & semantic parser verified.")
 
 
@@ -298,6 +312,11 @@ def test_m4_3_collector_and_trainer_dry_run() -> None:
             seed=77,
         )
         assert stats["train_episodes"] == 1 and stats["val_episodes"] == 1
+        import json as _json
+        for jp in (train_p, val_p):
+            recs = [_json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(recs) > 0
+            assert all("Current active subgoal cue:" in r["user"] for r in recs), f"Missing subgoal cue in {jp.name}"
 
         sys.path.insert(0, str(Path(__file__).resolve().parent / "remote_4090"))
         from train_vla_lora import validate_dataset

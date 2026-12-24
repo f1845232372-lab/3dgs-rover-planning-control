@@ -101,7 +101,7 @@ SCENE_LANDMARKS: Dict[str, List[SemanticLandmark]] = {
             name="gate_1",
             xy=(3.40, 4.40),
             keywords=("gate 1", "gate1", "first gate", "yellow floor", "1号门", "一号门", "红墙", "门1"),
-            capture_radius=1.05,
+            capture_radius=0.75,
             description="Narrow Gate #1 in the red baffle wall with yellow floor threshold",
         ),
         SemanticLandmark(
@@ -136,7 +136,7 @@ SCENE_LANDMARKS: Dict[str, List[SemanticLandmark]] = {
             name="gate_2",
             xy=(10.20, 7.02),
             keywords=("gate 2", "gate2", "second gate", "green wall", "2号门", "二号门", "绿墙", "门2"),
-            capture_radius=1.00,
+            capture_radius=0.75,
             description="Narrow Gate #2 in the green baffle wall with yellow threshold",
         ),
         SemanticLandmark(
@@ -246,6 +246,39 @@ def summarize_depth_sectors(
         "right_m": round(right_m, 2),
         "min_front_m": round(min_front, 2),
     }
+
+
+def format_subgoal_desc(
+    pose_xyyaw: np.ndarray,
+    active_lm: Optional[SemanticLandmark],
+) -> Optional[str]:
+    """Format the active semantic subgoal as a concise bearing/distance prompt cue."""
+    if active_lm is None:
+        return None
+    dx = active_lm.xy[0] - float(pose_xyyaw[0])
+    dy = active_lm.xy[1] - float(pose_xyyaw[1])
+    d_sg = float(np.hypot(dx, dy))
+    ang_sg = float(np.degrees(wrap_angle(float(np.arctan2(dy, dx)) - float(pose_xyyaw[2]))))
+    return f"{active_lm.name} ({active_lm.description}) at dist={d_sg:.2f}m, bearing={ang_sg:+.1f} deg"
+
+
+def build_reverse_landmarks(
+    scene_name: str,
+    goal_xy: Tuple[float, float],
+) -> List[SemanticLandmark]:
+    """Build reversed semantic landmark sequence for reverse-route expert demonstrations."""
+    base_lms = SCENE_LANDMARKS.get(scene_name, [])
+    rev_mid = list(reversed(base_lms[:-1])) if len(base_lms) >= 2 else []
+    rev_mid.append(
+        SemanticLandmark(
+            name="start_goal",
+            xy=goal_xy,
+            keywords=("start", "goal", "终点"),
+            capture_radius=0.55,
+            description="Reverse route final destination",
+        )
+    )
+    return rev_mid
 
 
 def build_vla_prompts(
@@ -501,6 +534,8 @@ class VLAPlanner:
                     description="Target goal position",
                 )
             ]
+        else:
+            self._landmarks = []
 
     def reset_mission(self, instruction: str) -> List[SemanticLandmark]:
         """Parse natural-language instruction into an ordered semantic subgoal plan."""
@@ -511,15 +546,19 @@ class VLAPlanner:
         base_lms = SCENE_LANDMARKS.get(self.scene_name, self._landmarks)
 
         # Match landmarks mentioned in the instruction in order of textual appearance
-        matched: List[Tuple[int, SemanticLandmark]] = []
-        for lm in base_lms:
+        matched: List[Tuple[int, int, SemanticLandmark]] = []
+        for base_idx, lm in enumerate(base_lms):
             positions = [text.find(kw.lower()) for kw in lm.keywords if text.find(kw.lower()) != -1]
             if positions:
-                matched.append((min(positions), lm))
+                matched.append((min(positions), base_idx, lm))
 
         if len(matched) >= 2:
             matched.sort(key=lambda item: item[0])
-            ordered = [lm for _, lm in matched]
+            idxs = [item[1] for item in matched]
+            if all(b >= a for a, b in zip(idxs, idxs[1:])):
+                ordered = list(base_lms[idxs[0] : idxs[-1] + 1])
+            else:
+                ordered = [item[2] for item in matched]
             # Always append final goal if the instruction mentions intermediate cues only
             if self.goal_xy is not None:
                 last_xy = ordered[-1].xy
@@ -798,23 +837,16 @@ class VLAPlanner:
         """Query remote RTX 4090 Qwen2.5-VL-7B OpenAI-compatible HTTP endpoint."""
         import requests
 
-        subgoal_desc = None
-        subgoal_name = ""
-        if active_lm is not None:
-            subgoal_name = active_lm.name
-            dx = active_lm.xy[0] - float(pose_xyyaw[0])
-            dy = active_lm.xy[1] - float(pose_xyyaw[1])
-            d_sg = float(np.hypot(dx, dy))
-            ang_sg = np.degrees(wrap_angle(float(np.arctan2(dy, dx)) - float(pose_xyyaw[2])))
-            subgoal_desc = f"{active_lm.name} ({active_lm.description}) at dist={d_sg:.2f}m, bearing={ang_sg:+.1f} deg"
+        subgoal_name = active_lm.name if active_lm is not None else ""
+        subgoal_desc = format_subgoal_desc(pose_xyyaw, active_lm)
 
-        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (no unseen subgoal_desc cue)
+        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (Route A subgoal cue enabled)
         sys_p, usr_p = build_vla_prompts(
             instruction=instruction,
             pose_xyyaw=pose_xyyaw,
             v_act=v_act,
             goal_xy=self.goal_xy,
-            subgoal_desc=None,
+            subgoal_desc=subgoal_desc,
             depth_summary=depth_summary,
             num_waypoints=self.cfg.num_waypoints,
         )
@@ -893,21 +925,15 @@ class VLAPlanner:
 
         self._ensure_local_hf_loaded()
         subgoal_name = active_lm.name if active_lm is not None else ""
-        subgoal_desc = None
-        if active_lm is not None:
-            dx = active_lm.xy[0] - float(pose_xyyaw[0])
-            dy = active_lm.xy[1] - float(pose_xyyaw[1])
-            d_sg = float(np.hypot(dx, dy))
-            ang_sg = np.degrees(wrap_angle(float(np.arctan2(dy, dx)) - float(pose_xyyaw[2])))
-            subgoal_desc = f"{active_lm.name} ({active_lm.description}) at dist={d_sg:.2f}m, bearing={ang_sg:+.1f} deg"
+        subgoal_desc = format_subgoal_desc(pose_xyyaw, active_lm)
 
-        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (no unseen subgoal_desc cue)
+        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (Route A subgoal cue enabled)
         sys_p, usr_p = build_vla_prompts(
             instruction=instruction,
             pose_xyyaw=pose_xyyaw,
             v_act=v_act,
             goal_xy=self.goal_xy,
-            subgoal_desc=None,
+            subgoal_desc=subgoal_desc,
             depth_summary=depth_summary,
             num_waypoints=self.cfg.num_waypoints,
         )

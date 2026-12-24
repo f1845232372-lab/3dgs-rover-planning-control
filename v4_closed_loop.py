@@ -127,7 +127,7 @@ def run_v4_episode(
     renderer_backend: str = "auto",
     align_ground: bool = False,
     voxel_size: Optional[float] = None,
-    max_time_s: float = 54.0,
+    max_time_s: float = 64.0,
     label: str = "V4-FastSlow",
     verbose: bool = True,
     shared_vla: Optional[VLAPlanner] = None,
@@ -906,6 +906,8 @@ def run_monte_carlo_benchmark(
             shared_vla=shared_vla,
             label=f"MC-{i + 1:02d} (seed={ep_seed}, unmap={unmapped_n})",
             verbose=True,
+            save_dashboard=(out_dir / "mc01_dashboard.png") if i == 0 else None,
+            save_trace_json=(out_dir / "mc01_trace.json") if i == 0 else None,
         )
         results.append(res)
 
