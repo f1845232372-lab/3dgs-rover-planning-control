@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from gaussian_scene import (
     estimate_navigable_bounds,
+    find_navigable_start_goal,
     load_3dgs_ply,
     project_to_2d_obstacles,
     save_3dgs_ply,
@@ -97,11 +98,12 @@ def postprocess_ply(
     input_ply: Path,
     out_dir: Path,
     scale_factor: float = 1.0,
+    auto_scale: bool = False,
     up_hint: Optional[Tuple[float, float, float]] = None,
     min_opacity: float = 0.08,
-    local_voxel_size: float = 0.06,
-    local_max_gaussians: int = 35000,
-    z_min: float = 0.05,
+    local_voxel_size: float = 0.05,
+    local_max_gaussians: int = 32000,
+    z_min: float = 0.16,
     z_max: float = 1.25,
 ) -> Tuple[Path, Path]:
     """Level ground plane, clean floaters, and save full (4090) + local (Windows D:) .ply files."""
@@ -114,6 +116,7 @@ def postprocess_ply(
         min_opacity=min_opacity,
         auto_align_ground=True,
         scale_factor=scale_factor,
+        auto_scale=auto_scale,
         up_hint=up_hint,
         return_align_info=True,
     )
@@ -121,6 +124,7 @@ def postprocess_ply(
     print(
         f"[M4-1 Post] Loaded {len(scene_full.means):,} valid splats | "
         f"Ground tilt corrected: {align_info.tilt_deg:.2f} deg | "
+        f"Metric scale: {align_info.scale_factor:.2f}x | "
         f"Floor normal: {np.round(align_info.plane_normal, 3)} | "
         f"Inliers: {align_info.inlier_count:,} ({align_info.inlier_ratio:.1%})"
     )
@@ -139,9 +143,20 @@ def postprocess_ply(
     save_3dgs_ply(scene_local, local_out)
     print(f"[M4-1 Post] Saved local D: PLY  : {local_out} ({len(scene_local.means):,} Gaussians)")
 
-    # Save a quick top-down 2D obstacle projection check image
-    bounds = estimate_navigable_bounds(scene_local, z_min=z_min, z_max=z_max, min_opacity=0.25)
-    obs_2d = project_to_2d_obstacles(scene_local, z_min=z_min, z_max=z_max, min_opacity=0.25)
+    # Save a quick top-down 2D obstacle projection + auto navigable route check image
+    bounds = estimate_navigable_bounds(
+        scene_local, z_min=-0.15, z_max=1.35, min_opacity=0.25, margin=0.35, percentile_clip=2.0
+    )
+    obs_2d = project_to_2d_obstacles(
+        scene_local, z_min=z_min, z_max=z_max, min_opacity=0.28, max_scale=0.45, n_sigma=1.7
+    )
+    auto_start, auto_goal, _, _, _ = find_navigable_start_goal(
+        scene_local, obs_2d, bounds=bounds, robot_radius=0.26, resolution=0.10
+    )
+    print(
+        f"[M4-1 Post] Auto navigable route: Start={tuple(round(v, 2) for v in auto_start)} -> "
+        f"Goal={tuple(round(v, 2) for v in auto_goal)} | Obstacles2D={len(obs_2d.centers):,}"
+    )
     try:
         import matplotlib
 
@@ -155,6 +170,8 @@ def postprocess_ply(
         axes[0].axhline(0.0, color="#2CA02C", linestyle="--", label="Aligned Floor (Z=0)")
         axes[0].axhline(z_min, color="#FF8C00", linestyle=":", label=f"z_min={z_min}m")
         axes[0].axhline(z_max, color="#D62728", linestyle=":", label=f"z_max={z_max}m")
+        axes[0].set_xlim(bounds[0] - 0.5, bounds[1] + 0.5)
+        axes[0].set_ylim(-0.6, 3.4)
         axes[0].set_xlabel("X (m)")
         axes[0].set_ylabel("Z (m)")
         axes[0].set_title(f"Side View (Tilt Corrected {align_info.tilt_deg:.1f} deg)")
@@ -163,6 +180,9 @@ def postprocess_ply(
 
         if len(obs_2d.centers) > 0:
             axes[1].scatter(obs_2d.centers[:, 0], obs_2d.centers[:, 1], s=4.0, c=obs_2d.colors, alpha=0.75)
+        axes[1].scatter([auto_start[0]], [auto_start[1]], color="#2CA02C", s=80, zorder=6, label="Auto Start")
+        axes[1].scatter([auto_goal[0]], [auto_goal[1]], color="#FF7F0E", s=120, marker="*", zorder=6, label="Auto Goal")
+        axes[1].legend(fontsize=8)
         axes[1].set_xlim(bounds[0], bounds[1])
         axes[1].set_ylim(bounds[2], bounds[3])
         axes[1].set_aspect("equal")
@@ -190,6 +210,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "data" / "real_scenes")
     parser.add_argument("--max-iters", type=int, default=30000)
     parser.add_argument("--scale-factor", type=float, default=1.0, help="Metric scale calibration factor")
+    parser.add_argument("--auto-scale", action="store_true", help="Auto-calibrate uncalibrated COLMAP room scale")
     parser.add_argument(
         "--up-hint",
         type=float,
@@ -215,6 +236,7 @@ def main() -> None:
             raw_ply,
             args.out_dir,
             scale_factor=args.scale_factor,
+            auto_scale=args.auto_scale,
             up_hint=up_hint,
             local_voxel_size=args.local_voxel_size,
             local_max_gaussians=args.local_max_gaussians,
@@ -226,6 +248,7 @@ def main() -> None:
             args.input_ply,
             args.out_dir,
             scale_factor=args.scale_factor,
+            auto_scale=args.auto_scale,
             up_hint=up_hint,
             local_voxel_size=args.local_voxel_size,
             local_max_gaussians=args.local_max_gaussians,

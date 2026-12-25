@@ -22,8 +22,12 @@ from collect_expert_data import collect_expert_dataset, extract_future_arc_waypo
 from gaussian_scene import (
     GaussianScene,
     align_scene_to_ground,
+    calibrate_room_scale,
     create_warehouse_3dgs_scene,
+    estimate_navigable_bounds,
+    find_navigable_start_goal,
     load_3dgs_ply,
+    project_to_2d_obstacles,
     quat_multiply,
     quats_to_rot_mats,
     rot_mat_to_quat,
@@ -97,7 +101,26 @@ def test_m4_1_ply_and_ground_alignment() -> None:
 
     # Clean up temporary test PLY
     tmp_ply.unlink(missing_ok=True)
-    print("  [PASS] PLY round-trip & RANSAC ground alignment verified.")
+
+    # Verify auto room-scale calibration & floor-supported navigable start/goal discovery
+    shrunk = GaussianScene(
+        means=loaded.means * 0.4,
+        scales=loaded.scales * 0.4,
+        rotations=loaded.rotations,
+        opacities=loaded.opacities,
+        colors=loaded.colors,
+    )
+    cal_scene, factor = calibrate_room_scale(shrunk, target_ceiling_m=2.6)
+    assert factor > 2.0, f"Expected upscale factor > 2.0 on shrunk scene, got {factor:.2f}"
+    bounds = estimate_navigable_bounds(loaded, z_min=-0.15, z_max=1.35, min_opacity=0.25)
+    obs2d = project_to_2d_obstacles(loaded, z_min=0.16, z_max=1.25, min_opacity=0.25)
+    st_xy, gl_xy, occ_nav, _, _ = find_navigable_start_goal(loaded, obs2d, bounds=bounds, robot_radius=0.26)
+    assert float(np.hypot(gl_xy[0] - st_xy[0], gl_xy[1] - st_xy[1])) > 4.0
+    c_st, _, _ = obs2d.query_clearance_and_grad(np.array(st_xy), robot_radius=0.26)
+    c_gl, _, _ = obs2d.query_clearance_and_grad(np.array(gl_xy), robot_radius=0.26)
+    assert c_st > 0.0 and c_gl > 0.0 and occ_nav.shape[0] > 10
+    print(f"  Auto-scale={factor:.2f}x | Auto-route {tuple(round(v, 2) for v in st_xy)} -> {tuple(round(v, 2) for v in gl_xy)} (clr={c_st:.2f}/{c_gl:.2f}m)")
+    print("  [PASS] PLY round-trip, RANSAC ground alignment, auto-scale & floor-supported routing verified.")
 
 
 def test_m4_1_large_voxel_downsample() -> None:

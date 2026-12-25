@@ -42,6 +42,7 @@ from gaussian_scene import (
     create_demo_3dgs_scene,
     create_warehouse_3dgs_scene,
     estimate_navigable_bounds,
+    find_navigable_start_goal,
     load_3dgs_ply,
     project_to_2d_obstacles,
 )
@@ -50,6 +51,7 @@ from main import build_unmapped_obstacles_along_path, merge_obstacles, merge_sce
 from mppi_controller import GPU_MPPIController, MPPIConfig
 from perception import DepthObstacleMapper
 from vla_planner import (
+    SemanticLandmark,
     VLAAction,
     VLAConfig,
     VLAPlanner,
@@ -127,6 +129,11 @@ def run_v4_episode(
     renderer_backend: str = "auto",
     align_ground: bool = False,
     voxel_size: Optional[float] = None,
+    scale_factor: float = 1.0,
+    auto_scale: bool = False,
+    up_hint: Optional[Tuple[float, float, float]] = None,
+    start_override: Optional[Tuple[float, float]] = None,
+    goal_override: Optional[Tuple[float, float]] = None,
     max_time_s: float = 64.0,
     label: str = "V4-FastSlow",
     verbose: bool = True,
@@ -142,44 +149,116 @@ def run_v4_episode(
         else AsyncRuntimeConfig(mode="sync", slow_period_s=vcfg.slow_period_s)
     )
     dt = 0.04
+    rover_cfg = RoverConfig()
+    custom_landmarks: Optional[List[SemanticLandmark]] = None
+    auto_init_yaw: Optional[float] = None
 
     # 1. Load or build 3DGS scene
     if ply_path:
+        eff_voxel = voxel_size if voxel_size is not None else (None if renderer_backend == "gsplat" else 0.045)
+        eff_max_g = None if renderer_backend == "gsplat" else 32000
         scene, align_info = load_3dgs_ply(
             ply_path,
-            max_gaussians=None if renderer_backend == "gsplat" else 60000,
-            voxel_size=voxel_size,
+            max_gaussians=eff_max_g,
+            min_opacity=0.15,
+            voxel_size=eff_voxel,
             auto_align_ground=align_ground,
+            scale_factor=scale_factor,
+            auto_scale=auto_scale,
+            up_hint=up_hint,
             return_align_info=True,
         )
         if align_info is not None and verbose:
-            print(f"[M4-1 Ground Align] Corrected tilt={align_info.tilt_deg:.2f} deg.")
-        bounds = estimate_navigable_bounds(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, margin=0.4)
-        start = (float(bounds[0] + 0.9), float(bounds[2] + 0.9))
-        goal = (float(bounds[1] - 0.9), float(bounds[3] - 0.9))
+            print(
+                f"[M4-1 Real PLY] {Path(ply_path).name}: {len(scene.means):,} splats | "
+                f"tilt={align_info.tilt_deg:.2f} deg | scale={align_info.scale_factor:.2f}x | "
+                f"floor_inliers={align_info.inlier_count} ({align_info.inlier_ratio:.1%})"
+            )
+        bounds = estimate_navigable_bounds(
+            scene, z_min=-0.15, z_max=1.35, min_opacity=0.25, margin=0.35, percentile_clip=2.0
+        )
+        # Real COLMAP floors have ~5-12 cm roughness; z_min=0.16 avoids false floor obstacles
+        obstacles_2d = project_to_2d_obstacles(
+            scene, z_min=0.16, z_max=1.25, min_opacity=0.28, max_scale=0.45, n_sigma=1.7
+        )
+        auto_start, auto_goal, occ_nav, xs_nav, ys_nav = find_navigable_start_goal(
+            scene, obstacles_2d, bounds=bounds, robot_radius=rover_cfg.radius, resolution=0.10
+        )
+        start = start_override if start_override is not None else auto_start
+        goal = goal_override if goal_override is not None else auto_goal
         scene_id = Path(ply_path).stem
+
+        # Build coarse topological room checkpoints (every ~2.4 m) for Route A VLA without leaking dense A*
+        try:
+            from planner import plan_astar
+
+            topo_path = plan_astar(start, goal, occ_nav, xs_nav, ys_nav)
+            if len(topo_path) >= 2:
+                tan_i = min(6, len(topo_path) - 1)
+                auto_init_yaw = float(
+                    np.arctan2(topo_path[tan_i, 1] - start[1], topo_path[tan_i, 0] - start[0])
+                )
+                diffs = np.linalg.norm(np.diff(topo_path, axis=0), axis=1)
+                s_cum = np.concatenate([[0.0], np.cumsum(diffs)])
+                total_s = float(s_cum[-1])
+                lms: List[SemanticLandmark] = []
+                s_pos = 2.4
+                idx_cp = 1
+                while s_pos < total_s - 0.8:
+                    px = float(np.interp(s_pos, s_cum, topo_path[:, 0]))
+                    py = float(np.interp(s_pos, s_cum, topo_path[:, 1]))
+                    lms.append(
+                        SemanticLandmark(
+                            name=f"room_cp_{idx_cp}",
+                            xy=(px, py),
+                            keywords=(f"cp {idx_cp}", "room", "corridor"),
+                            capture_radius=0.80,
+                            description=f"Indoor room waypoint #{idx_cp} along walkable floor",
+                        )
+                    )
+                    s_pos += 2.4
+                    idx_cp += 1
+                lms.append(
+                    SemanticLandmark(
+                        name="room_goal",
+                        xy=goal,
+                        keywords=("goal", "target", "终点"),
+                        capture_radius=0.55,
+                        description="Final destination inside the real 3DGS room",
+                    )
+                )
+                custom_landmarks = lms
+                if verbose:
+                    print(
+                        f"[M4-1 Real PLY Route] Start={tuple(round(v, 2) for v in start)} -> "
+                        f"Goal={tuple(round(v, 2) for v in goal)} | Geodesic={total_s:.2f}m | "
+                        f"Checkpoints={len(lms)} | Obstacles2D={len(obstacles_2d.centers)}"
+                    )
+        except Exception as exc:
+            if verbose:
+                print(f"[M4-1 Real PLY] Coarse checkpoint extraction skipped ({exc}); using direct goal.")
     elif scene_name == "warehouse":
         scene = create_warehouse_3dgs_scene(seed=42)
         bounds = (0.0, 14.0, 0.0, 10.0)
-        start = (1.2, 1.4)
-        goal = (12.6, 8.6)
+        start = start_override if start_override is not None else (1.2, 1.4)
+        goal = goal_override if goal_override is not None else (12.6, 8.6)
         scene_id = "warehouse"
+        obstacles_2d = project_to_2d_obstacles(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, n_sigma=2.0)
     elif scene_name == "courtyard":
         scene = create_demo_3dgs_scene(seed=42)
         bounds = (0.0, 12.0, 0.0, 10.0)
-        start = (1.0, 1.2)
-        goal = (10.8, 8.6)
+        start = start_override if start_override is not None else (1.0, 1.2)
+        goal = goal_override if goal_override is not None else (10.8, 8.6)
         scene_id = "courtyard"
+        obstacles_2d = project_to_2d_obstacles(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, n_sigma=2.0)
     else:
         raise ValueError(f"Unknown scene: {scene_name}")
 
     task_text = instruction if instruction else default_instruction_for_scene(scene_id)
-    rover_cfg = RoverConfig()
-    obstacles_2d = project_to_2d_obstacles(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, n_sigma=2.0)
 
     # 2. Optional V3 4D moving obstacles & M2 unmapped static crates
     dyn_manager = None
-    if dynamic_obstacles:
+    if dynamic_obstacles and not ply_path:
         from dynamic_obstacles import create_courtyard_moving_obstacles, create_warehouse_moving_obstacles
 
         dyn_manager = (
@@ -215,7 +294,7 @@ def run_v4_episode(
     renderer = GSplatRenderer(render_scene, backend=renderer_backend)
     depth_mapper = DepthObstacleMapper(renderer.cfg, obstacles_2d, bounds=bounds)
 
-    base_yaw = 1.15 if scene_id == "warehouse" else 0.70
+    base_yaw = auto_init_yaw if auto_init_yaw is not None else (1.15 if scene_id == "warehouse" else 0.70)
     init_state = np.array(
         [
             start[0] + float(init_jitter[0]),
@@ -254,9 +333,16 @@ def run_v4_episode(
         vla.num_calls = 0
         vla.num_parse_ok = 0
         vla.total_latency_ms = 0.0
+        if custom_landmarks is not None:
+            vla._init_landmarks(custom_landmarks)
     else:
-        vla = VLAPlanner(cfg=vcfg, scene_name=scene_id, goal_xy=goal)
-    vla.reset_mission(task_text)
+        vla = VLAPlanner(cfg=vcfg, scene_name=scene_id, goal_xy=goal, custom_landmarks=custom_landmarks)
+    if custom_landmarks is None:
+        vla.reset_mission(task_text)
+    else:
+        vla._subgoal_idx = 0
+        vla._last_steer_sign = 0.0
+        vla._recent_poses.clear()
     async_planner = AsyncSlowPlanner(vla, cfg=acfg)
 
     mppi = None
@@ -351,14 +437,15 @@ def run_v4_episode(
             if odom_sim is not None:
                 loc_err_log.append(float(np.hypot(belief_state[0] - rover.state[0], belief_state[1] - rover.state[1])))
 
-            # M2 online depth perception (discovers unmapped static crates)
-            ex_circ = (dyn_obs[0], dyn_obs[2]) if dyn_obs is not None else None
-            new_perc = depth_mapper.update(belief_state, depth_frame, hit_alpha, exclude_circles=ex_circ)
-            if new_perc > 0:
-                perc_obs = depth_mapper.get_perceived_obstacles()
-                runtime_obstacles = merge_obstacles(obstacles_2d, perc_obs)
-                if mppi is not None:
-                    mppi.update_esdf(runtime_obstacles)
+            # M2 online depth perception (discovers unmapped static crates; skip on real PLY when unmapped=0)
+            if (not ply_path) or (unmapped_count > 0):
+                ex_circ = (dyn_obs[0], dyn_obs[2]) if dyn_obs is not None else None
+                new_perc = depth_mapper.update(belief_state, depth_frame, hit_alpha, exclude_circles=ex_circ)
+                if new_perc > 0:
+                    perc_obs = depth_mapper.get_perceived_obstacles()
+                    runtime_obstacles = merge_obstacles(obstacles_2d, perc_obs)
+                    if mppi is not None:
+                        mppi.update_esdf(runtime_obstacles)
 
             # ---- SLOW SYSTEM (Async / Delayed / Sync): SensorFrame -> AsyncSlowPlanner ----
             if vcfg.backend == "mock":
@@ -1118,6 +1205,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--renderer", type=str, default="auto", choices=["auto", "gsplat", "torch"])
     parser.add_argument("--align-ground", action="store_true", help="Auto RANSAC ground leveling for --ply")
     parser.add_argument("--voxel-size", type=float, default=None, help="3D voxel downsample size for --ply")
+    parser.add_argument("--scale-factor", type=float, default=1.0, help="Optional metric scale multiplier for --ply")
+    parser.add_argument("--auto-scale", action="store_true", help="Auto-calibrate uncalibrated COLMAP --ply room scale")
+    parser.add_argument("--up-hint", type=float, nargs=3, default=None, metavar=("UX", "UY", "UZ"), help="Optional up-axis hint for --align-ground")
+    parser.add_argument("--start", type=float, nargs=2, default=None, metavar=("X", "Y"), help="Optional start (x, y) override")
+    parser.add_argument("--goal", type=float, nargs=2, default=None, metavar=("X", "Y"), help="Optional goal (x, y) override")
     parser.add_argument("--ablation", action="store_true", help="Run M4-2 CBF-QP ON vs OFF single-variable ablation")
     parser.add_argument("--monte-carlo", type=int, default=0, help="Run N-episode randomized Monte-Carlo stress bench")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"), help="Directory for output plots & JSON reports")
@@ -1183,6 +1275,11 @@ if __name__ == "__main__":
             renderer_backend=args.renderer,
             align_ground=args.align_ground,
             voxel_size=args.voxel_size,
+            scale_factor=args.scale_factor,
+            auto_scale=args.auto_scale,
+            up_hint=tuple(args.up_hint) if args.up_hint is not None else None,
+            start_override=tuple(args.start) if args.start is not None else None,
+            goal_override=tuple(args.goal) if args.goal is not None else None,
             save_dashboard=args.out_dir / "v4_closed_loop_summary.png",
             save_trace_json=args.out_dir / "v4_closed_loop_trace.json",
         )

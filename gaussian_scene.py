@@ -10,12 +10,13 @@ quaternion rotation, opacity, color) to 2D ground rover planning & control:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import binary_dilation
+from scipy.ndimage import binary_dilation, distance_transform_edt, label as cc_label
 from scipy.spatial import cKDTree
 
 
@@ -828,6 +829,15 @@ def align_scene_to_ground(
     in_core = np.all((pts_valid >= lo_b) & (pts_valid <= hi_b), axis=1)
     pts_core = pts_valid[in_core] if int(np.sum(in_core)) >= 30 else pts_valid
 
+    # Adapt RANSAC plane thickness gently only for wildly uncalibrated COLMAP scales
+    core_spans = np.percentile(pts_core, 95.0, axis=0) - np.percentile(pts_core, 5.0, axis=0)
+    min_span = float(np.min(core_spans))
+    eff_thresh = float(inlier_thresh)
+    if min_span < 1.2:
+        eff_thresh = max(0.008, min(eff_thresh, 0.025 * min_span))
+    elif min_span > 15.0:
+        eff_thresh = max(eff_thresh, 0.015 * min_span)
+
     # Prefer flat disc-like splats (typical of floor/wall surfaces in 3DGS) as RANSAC seeds
     flat_mask = (min_s[valid] / np.maximum(max_s[valid], 1e-6)) < 0.45
     if int(np.sum(in_core)) >= 30:
@@ -901,15 +911,15 @@ def align_scene_to_ground(
                 d_val = -d_val
 
         proj_e = eval_pts @ n_vec
-        inlier_mask = np.abs(proj_e - d_val) <= inlier_thresh
+        inlier_mask = np.abs(proj_e - d_val) <= eff_thresh
         n_in = int(np.sum(inlier_mask))
         if n_in < 20:
             continue
 
         # Check one-sidedness on the whole scene core: a real floor lies at the bottom boundary
         proj_c = core_eval @ n_vec
-        frac_above = float(np.mean(proj_c >= d_val - inlier_thresh))
-        frac_below = float(np.mean(proj_c <= d_val + inlier_thresh))
+        frac_above = float(np.mean(proj_c >= d_val - eff_thresh))
+        frac_below = float(np.mean(proj_c <= d_val + eff_thresh))
 
         if up_vec is not None:
             # With an explicit up hint, floor must have the scene predominantly above it
@@ -946,7 +956,7 @@ def align_scene_to_ground(
 
     # Refine winning floor plane using SVD least-squares on all core inliers
     proj_all = eval_pts @ best_n
-    inlier_mask = np.abs(proj_all - best_d) <= inlier_thresh
+    inlier_mask = np.abs(proj_all - best_d) <= eff_thresh
     if int(np.sum(inlier_mask)) >= 10:
         in_pts = eval_pts[inlier_mask]
         centroid = np.mean(in_pts, axis=0)
@@ -956,7 +966,7 @@ def align_scene_to_ground(
             refined_n = -refined_n
         best_n = refined_n / max(float(np.linalg.norm(refined_n)), 1e-12)
         best_d = float(np.dot(best_n, centroid))
-        best_inliers = int(np.sum(np.abs(eval_pts @ best_n - best_d) <= inlier_thresh))
+        best_inliers = int(np.sum(np.abs(eval_pts @ best_n - best_d) <= eff_thresh))
 
     # Ensure normal points toward the interior bulk of the scene (+Z up)
     if up_vec is not None:
@@ -996,6 +1006,151 @@ def align_scene_to_ground(
         inlier_ratio=float(best_inliers / max(len(eval_pts), 1)),
     )
     return GaussianScene(means_aligned, scales, rots_aligned, opacs, cols), info
+
+
+def calibrate_room_scale(
+    scene: GaussianScene,
+    target_ceiling_m: float = 2.6,
+    min_opacity: float = 0.25,
+    only_if_uncalibrated: bool = True,
+) -> Tuple[GaussianScene, float]:
+    """Auto-calibrate uncalibrated COLMAP/3DGS scene units to realistic indoor meters.
+
+    Inspects the vertical span of core interior splats above the aligned Z=0 floor.
+    If the 95th-percentile ceiling height falls outside realistic room heights [1.8, 3.8] m
+    (or `only_if_uncalibrated=False`), uniformly scales `means` and `scales` to match
+    `target_ceiling_m`.
+    """
+    mask = (scene.opacities >= min_opacity) & (scene.means[:, 2] >= -0.10)
+    pts = scene.means[mask] if int(np.sum(mask)) >= 50 else scene.means
+    if len(pts) < 20:
+        return scene, 1.0
+
+    lo_xy = np.percentile(pts[:, :2], 10.0, axis=0)
+    hi_xy = np.percentile(pts[:, :2], 90.0, axis=0)
+    in_xy = (
+        (pts[:, 0] >= lo_xy[0])
+        & (pts[:, 0] <= hi_xy[0])
+        & (pts[:, 1] >= lo_xy[1])
+        & (pts[:, 1] <= hi_xy[1])
+    )
+    z_core = pts[in_xy, 2] if int(np.sum(in_xy)) >= 30 else pts[:, 2]
+    z_ceil = float(np.percentile(z_core, 95.0))
+    if z_ceil <= 0.15:
+        return scene, 1.0
+    if only_if_uncalibrated and 1.8 <= z_ceil <= 3.8:
+        return scene, 1.0
+
+    factor = float(np.clip(target_ceiling_m / z_ceil, 0.15, 6.0))
+    scaled = GaussianScene(
+        means=scene.means * factor,
+        scales=scene.scales * factor,
+        rotations=scene.rotations,
+        opacities=scene.opacities,
+        colors=scene.colors,
+    )
+    return scaled, factor
+
+
+def find_navigable_start_goal(
+    scene: GaussianScene,
+    obstacles: ObstacleEllipses2D,
+    bounds: Tuple[float, float, float, float],
+    robot_radius: float,
+    resolution: float = 0.10,
+    floor_z_band: Tuple[float, float] = (-0.22, 0.16),
+    min_clearance_m: float = 0.30,
+    require_floor_support: bool = True,
+) -> Tuple[Tuple[float, float], Tuple[float, float], np.ndarray, np.ndarray, np.ndarray]:
+    """Automatically discover a collision-free indoor `(start, goal)` pair in a real `.ply` scene.
+
+    Uses reconstructed floor Gaussian support (`z in floor_z_band`) to distinguish real
+    walkable indoor floor from exterior empty void outside the walls, extracts the largest
+    connected walkable floor component, and runs a 2-pass geodesic BFS diameter search
+    over high-clearance interior cells.
+
+    Returns:
+        (start_xy, goal_xy, occ_nav, xs, ys) where `occ_nav` marks all cells outside the
+        connected walkable floor component as occupied so A* stays strictly indoors.
+    """
+    occ_grid, xs, ys = rasterize_occupancy_grid(
+        obstacles, bounds=bounds, resolution=resolution, robot_radius=robot_radius
+    )
+    ny, nx = occ_grid.shape
+    x_min, _, y_min, _ = bounds
+
+    walkable = ~occ_grid
+    if require_floor_support and len(scene.means) > 0:
+        f_mask = (
+            (scene.opacities >= 0.20)
+            & (scene.means[:, 2] >= floor_z_band[0])
+            & (scene.means[:, 2] <= floor_z_band[1])
+        )
+        f_pts = scene.means[f_mask, :2]
+        if len(f_pts) >= 30:
+            raw_floor = np.zeros((ny, nx), dtype=bool)
+            fx = np.floor((f_pts[:, 0] - x_min) / resolution).astype(np.int64)
+            fy = np.floor((f_pts[:, 1] - y_min) / resolution).astype(np.int64)
+            in_b = (fx >= 0) & (fx < nx) & (fy >= 0) & (fy < ny)
+            raw_floor[fy[in_b], fx[in_b]] = True
+            # Bridge small camera-coverage gaps in floor reconstruction (~0.30 m radius)
+            yy, xx = np.ogrid[-3:4, -3:4]
+            disk = (xx * xx + yy * yy) <= 9
+            floor_support = binary_dilation(raw_floor, structure=disk)
+            cand_walk = (~occ_grid) & floor_support
+            if int(np.sum(cand_walk)) >= 40:
+                walkable = cand_walk
+
+    if not np.any(walkable):
+        # Last-resort fallback: relax to uninflated free center
+        cx = 0.5 * (bounds[0] + bounds[1])
+        cy = 0.5 * (bounds[2] + bounds[3])
+        return (cx - 0.5, cy), (cx + 0.5, cy), occ_grid, xs, ys
+
+    labels, num_comp = cc_label(walkable)
+    if num_comp > 1:
+        counts = np.bincount(labels.ravel())
+        counts[0] = 0
+        best_lbl = int(np.argmax(counts))
+        comp_mask = labels == best_lbl
+    else:
+        comp_mask = walkable
+
+    edt_m = distance_transform_edt(comp_mask) * resolution
+    max_edt = float(np.max(edt_m))
+    clr_thresh = min(min_clearance_m, max(0.05, 0.45 * max_edt))
+    good_cells = comp_mask & (edt_m >= clr_thresh)
+    if int(np.sum(good_cells)) < 2:
+        good_cells = comp_mask
+
+    def _bfs_furthest(seed_rc: Tuple[int, int]) -> Tuple[int, int]:
+        dist_map = np.full((ny, nx), -1, dtype=np.int32)
+        q: deque = deque([seed_rc])
+        dist_map[seed_rc] = 0
+        far_rc = seed_rc
+        far_d = 0
+        while q:
+            r, c = q.popleft()
+            d_cur = int(dist_map[r, c])
+            if good_cells[r, c] and d_cur > far_d:
+                far_d = d_cur
+                far_rc = (r, c)
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < ny and 0 <= nc < nx and comp_mask[nr, nc] and dist_map[nr, nc] == -1:
+                    dist_map[nr, nc] = d_cur + 1
+                    q.append((nr, nc))
+        return far_rc
+
+    seed_idx = int(np.argmax(np.where(comp_mask, edt_m, -1.0)))
+    seed_rc = (seed_idx // nx, seed_idx % nx)
+    rc_start = _bfs_furthest(seed_rc)
+    rc_goal = _bfs_furthest(rc_start)
+
+    start_xy = (float(xs[rc_start[1]]), float(ys[rc_start[0]]))
+    goal_xy = (float(xs[rc_goal[1]]), float(ys[rc_goal[0]]))
+    occ_nav = ~comp_mask
+    return start_xy, goal_xy, occ_nav, xs, ys
 
 
 def estimate_navigable_bounds(
@@ -1076,6 +1231,8 @@ def load_3dgs_ply(
     voxel_size: Optional[float] = None,
     auto_align_ground: bool = False,
     scale_factor: float = 1.0,
+    auto_scale: bool = False,
+    target_ceiling_m: float = 2.6,
     up_hint: Optional[Tuple[float, float, float]] = None,
     return_align_info: bool = False,
 ) -> GaussianScene | Tuple[GaussianScene, Optional[GroundAlignmentInfo]]:
@@ -1195,7 +1352,12 @@ def load_3dgs_ply(
             colors=scene.colors,
         )
 
-    if voxel_size is not None and voxel_size > 0.0:
+    if auto_scale:
+        scene, extra_scale = calibrate_room_scale(scene, target_ceiling_m=target_ceiling_m)
+        if align_info is not None:
+            align_info.scale_factor *= extra_scale
+
+    if voxel_size is not None and voxel_size > 0.0 and (max_gaussians is None or len(scene.means) > max_gaussians):
         scene = voxel_downsample_scene(
             scene,
             voxel_size=voxel_size,

@@ -24,6 +24,7 @@ from gaussian_scene import (
     create_demo_3dgs_scene,
     create_warehouse_3dgs_scene,
     estimate_navigable_bounds,
+    find_navigable_start_goal,
     load_3dgs_ply,
     project_to_2d_obstacles,
     rasterize_occupancy_grid,
@@ -188,59 +189,77 @@ def run_simulation(
     renderer_backend: str = "auto",
     align_ground: bool = False,
     voxel_size: Optional[float] = None,
+    scale_factor: float = 1.0,
+    auto_scale: bool = False,
+    up_hint: Optional[Tuple[float, float, float]] = None,
+    start_override: Optional[Tuple[float, float]] = None,
+    goal_override: Optional[Tuple[float, float]] = None,
     make_gif: bool = False,
     show: bool = False,
 ) -> Tuple[SimulationLog, Path]:
     """Run the full 3DGS projection -> A* -> spline -> closed-loop tracking pipeline."""
-    # 1. Load or generate 3DGS scene
+    rover_cfg = RoverConfig()
+    t0 = time.perf_counter()
+
+    # 1. Load or generate 3DGS scene + project 2D obstacles & occupancy grid
     if ply_path:
+        z_band = (0.16, 1.25)
+        eff_voxel = voxel_size if voxel_size is not None else (None if renderer_backend == "gsplat" else 0.045)
+        eff_max_g = None if renderer_backend == "gsplat" else 32000
         scene, align_info = load_3dgs_ply(
             ply_path,
-            max_gaussians=None if renderer_backend == "gsplat" else 60000,
-            voxel_size=voxel_size,
+            max_gaussians=eff_max_g,
+            min_opacity=0.15,
+            voxel_size=eff_voxel,
             auto_align_ground=align_ground,
+            scale_factor=scale_factor,
+            auto_scale=auto_scale,
+            up_hint=up_hint,
             return_align_info=True,
         )
         if align_info is not None:
             print(
-                f"[M4-1 Ground Align] Corrected tilt={align_info.tilt_deg:.2f} deg "
-                f"(inliers={align_info.inlier_count}, ratio={align_info.inlier_ratio:.2%})."
+                f"[M4-1 Ground Align] {Path(ply_path).name}: {len(scene.means):,} splats | "
+                f"tilt={align_info.tilt_deg:.2f} deg | scale={align_info.scale_factor:.2f}x | "
+                f"inliers={align_info.inlier_count} ({align_info.inlier_ratio:.1%})."
             )
-        bounds = estimate_navigable_bounds(scene, z_min=0.05, z_max=1.25, min_opacity=0.25, margin=0.4)
-        x_lo, x_hi, y_lo, y_hi = bounds
-        start = (float(x_lo + 0.8), float(y_lo + 0.8))
-        goal = (float(x_hi - 0.8), float(y_hi - 0.8))
+        bounds = estimate_navigable_bounds(
+            scene, z_min=-0.15, z_max=1.35, min_opacity=0.25, margin=0.35, percentile_clip=2.0
+        )
+        obstacles_2d = project_to_2d_obstacles(
+            scene, z_min=0.16, z_max=1.25, min_opacity=0.28, max_scale=0.45, n_sigma=1.7
+        )
+        auto_start, auto_goal, occ_grid, xs, ys = find_navigable_start_goal(
+            scene, obstacles_2d, bounds=bounds, robot_radius=rover_cfg.radius, resolution=0.10
+        )
+        start = start_override if start_override is not None else auto_start
+        goal = goal_override if goal_override is not None else auto_goal
+        print(
+            f"[M4-1 Real PLY Route] Start={tuple(round(v, 2) for v in start)} -> "
+            f"Goal={tuple(round(v, 2) for v in goal)} | Obstacles2D={len(obstacles_2d.centers)}"
+        )
     elif scene_name == "warehouse":
+        z_band = (0.05, 1.25)
         scene = create_warehouse_3dgs_scene(seed=42)
         bounds = (0.0, 14.0, 0.0, 10.0)
-        start = (1.2, 1.4)
-        goal = (12.6, 8.6)
+        start = start_override if start_override is not None else (1.2, 1.4)
+        goal = goal_override if goal_override is not None else (12.6, 8.6)
+        obstacles_2d = project_to_2d_obstacles(scene, z_min=z_band[0], z_max=z_band[1], min_opacity=0.25, n_sigma=2.0)
+        occ_grid, xs, ys = rasterize_occupancy_grid(
+            obstacles_2d, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
+        )
     elif scene_name == "courtyard":
+        z_band = (0.05, 1.25)
         scene = create_demo_3dgs_scene(seed=42)
         bounds = (0.0, 12.0, 0.0, 10.0)
-        start = (1.0, 1.2)
-        goal = (10.8, 8.6)
+        start = start_override if start_override is not None else (1.0, 1.2)
+        goal = goal_override if goal_override is not None else (10.8, 8.6)
+        obstacles_2d = project_to_2d_obstacles(scene, z_min=z_band[0], z_max=z_band[1], min_opacity=0.25, n_sigma=2.0)
+        occ_grid, xs, ys = rasterize_occupancy_grid(
+            obstacles_2d, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius
+        )
     else:
         raise ValueError(f"Unknown scene: {scene_name}")
-
-    rover_cfg = RoverConfig()
-    z_band = (0.05, 1.25)
-
-    # 2. Project 3DGS to 2D Gaussian obstacle ellipses + rasterize occupancy grid
-    t0 = time.perf_counter()
-    obstacles_2d = project_to_2d_obstacles(
-        scene,
-        z_min=z_band[0],
-        z_max=z_band[1],
-        min_opacity=0.25,
-        n_sigma=2.0,
-    )
-    occ_grid, xs, ys = rasterize_occupancy_grid(
-        obstacles_2d,
-        bounds=bounds,
-        resolution=0.10,
-        robot_radius=rover_cfg.radius,
-    )
 
     # 3. Global path planning + collision-safe shortcutting + time parameterization
     dt = 0.04
@@ -252,7 +271,7 @@ def run_simulation(
     plan_ms = (time.perf_counter() - t0) * 1000.0
 
     dyn_manager = None
-    if dynamic_obstacles:
+    if dynamic_obstacles and not ply_path:
         from dynamic_obstacles import create_courtyard_moving_obstacles, create_warehouse_moving_obstacles
 
         dyn_manager = (
@@ -410,7 +429,7 @@ def run_simulation(
                     odom_sim.set_state(refined_pose)
                     belief_state = odom_sim.state.copy()
 
-            if depth_mapper is not None:
+            if depth_mapper is not None and ((not ply_path) or (unmapped_count > 0)):
                 t_p0 = time.perf_counter()
                 ex_circ = (dyn_obs[0], dyn_obs[2]) if dyn_obs is not None else None
                 new_perceived = depth_mapper.update(belief_state, depth_frame, hit_alpha, exclude_circles=ex_circ)
@@ -834,6 +853,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional 3D voxel downsampling size in meters for large .ply scenes (e.g. 0.05)",
     )
+    parser.add_argument("--scale-factor", type=float, default=1.0, help="Optional metric scale multiplier for --ply")
+    parser.add_argument("--auto-scale", action="store_true", help="Auto-calibrate uncalibrated COLMAP --ply room scale")
+    parser.add_argument("--up-hint", type=float, nargs=3, default=None, metavar=("UX", "UY", "UZ"))
+    parser.add_argument("--start", type=float, nargs=2, default=None, metavar=("X", "Y"))
+    parser.add_argument("--goal", type=float, nargs=2, default=None, metavar=("X", "Y"))
     parser.add_argument("--animate", action="store_true", help="Save animated GIF (requires Pillow)")
     parser.add_argument("--show", action="store_true", help="Display interactive Matplotlib window")
     return parser.parse_args()
@@ -858,6 +882,11 @@ if __name__ == "__main__":
         renderer_backend=args.renderer,
         align_ground=args.align_ground,
         voxel_size=args.voxel_size,
+        scale_factor=args.scale_factor,
+        auto_scale=args.auto_scale,
+        up_hint=tuple(args.up_hint) if args.up_hint is not None else None,
+        start_override=tuple(args.start) if args.start is not None else None,
+        goal_override=tuple(args.goal) if args.goal is not None else None,
         make_gif=args.animate,
         show=args.show,
     )
