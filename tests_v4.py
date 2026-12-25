@@ -18,9 +18,16 @@ from async_vla_runtime import (
     WatchdogStatus,
     reanchor_delayed_action,
 )
-from collect_expert_data import collect_expert_dataset, extract_future_arc_waypoints, label_semantic_action
+from collect_expert_data import (
+    collect_dagger_dataset,
+    collect_expert_dataset,
+    extract_future_arc_waypoints,
+    label_semantic_action,
+)
+from controller import GaussianCBFSafetyFilter, RoverConfig
 from gaussian_scene import (
     GaussianScene,
+    ObstacleEllipses2D,
     align_scene_to_ground,
     calibrate_room_scale,
     create_warehouse_3dgs_scene,
@@ -37,6 +44,7 @@ from gaussian_scene import (
 from gsplat_renderer import GSplatRenderer, has_gsplat
 from renderer import CameraConfig
 from vla_planner import (
+    HistoryStep,
     VLAAction,
     VLAConfig,
     VLAPlanner,
@@ -44,6 +52,7 @@ from vla_planner import (
     build_vla_prompts,
     default_instruction_for_scene,
     ego_to_world_waypoints,
+    format_motion_history,
     format_subgoal_desc,
     parse_vla_json_response,
     vla_action_to_local_trajectory,
@@ -254,7 +263,47 @@ def test_m4_2_vla_json_and_coords() -> None:
     )
     traj_stop = vla_action_to_local_trajectory(pose, 0.0, stop_act, dt=0.04)
     assert float(np.max(np.abs(traj_stop.v))) == 0.0
-    print("  [PASS] VLA coordinate transforms, JSON sanitizer & semantic parser verified.")
+
+    # Verify short-horizon motion history formatting (empty, NORMAL, STALLED) & prompt injection
+    h_empty = format_motion_history([], pose)
+    assert "mission start" in h_empty and "NORMAL" in h_empty
+    h_norm = format_motion_history(
+        [
+            HistoryStep(np.array([0.0, 0.0, 0.0]), "MOVE_FORWARD", 0.85, np.array([2.0, 0.0])),
+            HistoryStep(np.array([0.55, 0.0, 0.0]), "TURN_LEFT", 0.72, np.array([1.8, 0.5])),
+        ],
+        np.array([1.10, 0.15, 0.20]),
+    )
+    assert "step -2:" in h_norm and "step -1:" in h_norm and "Progress status: NORMAL" in h_norm
+    h_stall = format_motion_history(
+        [
+            HistoryStep(np.array([1.0, 1.0, 0.0]), "DETOUR_LEFT", 0.55, np.array([1.5, 0.4])),
+            HistoryStep(np.array([1.04, 1.02, 0.1]), "DETOUR_RIGHT", 0.55, np.array([1.5, -0.4])),
+        ],
+        np.array([1.05, 1.01, -0.05]),
+    )
+    assert "Progress status: STALLED" in h_stall
+    _, usr_hist = build_vla_prompts("Pass Gate 1.", pose, 0.5, subgoal_desc=sg_desc, history_desc=h_stall)
+    assert "Recent motion history" in usr_hist and "STALLED" in usr_hist
+
+    # Verify narrow-gate CBF-QP soft-buffer keeps positive forward speed without head-on stall
+    rcfg = RoverConfig()
+    cbf = GaussianCBFSafetyFilter(rcfg)
+    # Two opposing gatepost Gaussians at y=+0.45 and y=-0.45 around x=0.15 (gap clearance ~0.03m beyond 0.22m radius!)
+    gate_scene = GaussianScene(
+        means=np.array([[0.15, 0.45, 0.5], [0.15, -0.45, 0.5]], dtype=np.float64),
+        scales=np.array([[0.10, 0.10, 0.20], [0.10, 0.10, 0.20]], dtype=np.float64),
+        rotations=np.array([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float64),
+        opacities=np.array([0.9, 0.9], dtype=np.float64),
+        colors=np.array([[0.8, 0.2, 0.2], [0.8, 0.2, 0.2]], dtype=np.float64),
+    )
+    obs_gate = project_to_2d_obstacles(gate_scene, z_min=0.05, z_max=1.25, min_opacity=0.25, n_sigma=2.0)
+    v_gate, w_gate, _, clr_gate = cbf.filter(np.array([0.0, 0.0, 0.0]), (0.70, 0.0), obs_gate)
+    assert clr_gate > 0.0 and v_gate >= 0.32 and abs(w_gate) < 0.25, (
+        f"Narrow-gate CBF stalled or bounced: v={v_gate:.3f}, w={w_gate:.3f}, clr={clr_gate:.3f}"
+    )
+    print(f"  Narrow-gate CBF pass-through OK: v={v_gate:.2f} m/s, w={w_gate:+.2f} rad/s, clr={clr_gate:.3f} m")
+    print("  [PASS] VLA coordinate transforms, motion history, narrow-gate CBF & JSON sanitizer verified.")
 
 
 def test_async_reanchor_and_watchdog() -> None:
@@ -302,6 +351,10 @@ def test_async_reanchor_and_watchdog() -> None:
         t = k * 0.04
         pose = np.array([1.2 + 0.1 * (t if t < 1.5 else 1.5), 1.4, 0.8], dtype=np.float64)
         frame = SensorFrame(timestamp_s=t, pose_belief=pose, v_act=0.2, omega_act=0.0, rgb_uint8=dummy_rgb)
+        if k == 0:
+            assert planner.needs_vlm_frame(t) is True
+        elif k == 1:
+            assert planner.needs_vlm_frame(t) is False
         act, st, is_new = planner.step(frame, "Pass Gate 1 and reach goal.")
         statuses.append(st)
         if is_new and act is not None:
@@ -380,17 +433,36 @@ def test_m4_3_collector_and_trainer_dry_run() -> None:
             recs = [_json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
             assert len(recs) > 0
             assert all("Current active subgoal cue:" in r["user"] for r in recs), f"Missing subgoal cue in {jp.name}"
+            assert all("Recent motion history" in r["user"] for r in recs), f"Missing motion history in {jp.name}"
+
+        # Also smoke-test 1 DAgger episode with sim_delayed + unmapped crate + motion history
+        dag_p, merged_p, _ = collect_dagger_dataset(
+            out_dir=tmp_dir,
+            scenes=["courtyard"],
+            num_episodes=1,
+            dagger_round=1,
+            vla_cfg=VLAConfig(backend="mock", mock_noise_std=0.10, mock_hallucination_prob=0.15),
+            img_width=192,
+            img_height=144,
+            dynamic_obstacles=False,
+            max_unmapped=1,
+            sim_latency_s=0.40,
+            seed=99,
+        )
+        assert dag_p.exists() and merged_p is not None and merged_p.exists()
+        dag_recs = [_json.loads(line) for line in dag_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(dag_recs) > 0 and all("Recent motion history" in r["user"] for r in dag_recs)
 
         sys.path.insert(0, str(Path(__file__).resolve().parent / "remote_4090"))
         from train_vla_lora import validate_dataset
 
-        report = validate_dataset(tmp_dir, train_p, val_p)
+        report = validate_dataset(tmp_dir, merged_p, val_p)
         assert report["train"]["json_parse_rate"] == 1.0
         assert report["val"]["json_parse_rate"] == 1.0
         assert report["episode_overlap"] == [], f"Leakage detected: {report['episode_overlap']}"
         print(
-            f"  Mini dataset OK: train={report['train']['count']} val={report['val']['count']} "
-            f"overlap={report['episode_overlap']}"
+            f"  Mini dataset + DAgger OK: merged_train={report['train']['count']} "
+            f"(dagger={len(dag_recs)}) val={report['val']['count']} overlap={report['episode_overlap']}"
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

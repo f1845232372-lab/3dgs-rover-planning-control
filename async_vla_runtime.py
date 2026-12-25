@@ -265,6 +265,23 @@ class AsyncSlowPlanner:
             return True
         return (t_s - self._last_submit_t) >= (self.cfg.slow_period_s - 1e-6)
 
+    def needs_vlm_frame(self, t_s: float) -> bool:
+        """Return True iff calling `step()` at `t_s` can actually submit a new VLM request.
+
+        Allows fast-loop callers to skip expensive high-resolution RGB rendering on non-submit ticks.
+        """
+        if not self._due_for_submit(t_s) or self._in_outage(t_s):
+            return False
+        if self.mode == "sync":
+            return True
+        if self.mode == "sim_delayed":
+            if self._pending_sim is None:
+                return True
+            deliver_t, _ = self._pending_sim
+            return t_s >= deliver_t - 1e-9
+        with self._lock:
+            return (not self._thread_busy) or (self._thread_result is not None) or (self._thread_error is not None)
+
     def _record_good_action(self, action: VLAAction, t_now: float) -> None:
         self.stats.responses_received += 1
         self.stats.latencies_ms.append(float(action.latency_ms))

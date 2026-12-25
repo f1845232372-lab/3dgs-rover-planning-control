@@ -85,6 +85,16 @@ class VLAAction:
 
 
 @dataclass
+class HistoryStep:
+    """Compact past slow-system state-action record for short-horizon VLA memory."""
+
+    pose_xyyaw: np.ndarray         # (3,) [x, y, yaw] at the past slow tick
+    semantic_action: str
+    target_speed: float
+    wp_end_ego: np.ndarray         # (2,) [dx_fwd, dy_left] endpoint of past local waypoints
+
+
+@dataclass
 class SemanticLandmark:
     """Named semantic checkpoint in a 3DGS scene for multi-step language instructions."""
 
@@ -281,6 +291,49 @@ def build_reverse_landmarks(
     return rev_mid
 
 
+def format_motion_history(
+    history: Sequence[HistoryStep],
+    pose_now: np.ndarray,
+    max_steps: int = 3,
+) -> str:
+    """Format the last 1..3 slow ticks into a compact, domain-invariant motion memory block."""
+    recent = list(history[-max_steps:]) if history else []
+    if not recent:
+        return "Recent motion history: none (mission start).\nProgress status: NORMAL (starting mission)."
+
+    pose_cur = np.asarray(pose_now, dtype=np.float64)
+    m = len(recent)
+    lines = [f"Recent motion history (oldest->newest, last {m} tick(s)):"]
+    moved_list: List[float] = []
+    for i, h in enumerate(recent):
+        nxt = recent[i + 1].pose_xyyaw if (i + 1) < m else pose_cur
+        moved = float(np.linalg.norm(nxt[:2] - h.pose_xyyaw[:2]))
+        dyaw_deg = float(np.degrees(wrap_angle(float(nxt[2]) - float(h.pose_xyyaw[2]))))
+        moved_list.append(moved)
+        lines.append(
+            f"- step -{m - i}: act={h.semantic_action}({h.target_speed:.2f}m/s), "
+            f"moved={moved:.2f}m, dyaw={dyaw_deg:+.0f}deg, "
+            f"prev_wp_end=({float(h.wp_end_ego[0]):.2f},{float(h.wp_end_ego[1]):+.2f})"
+        )
+
+    last_moved = moved_list[-1]
+    net_2 = float(np.linalg.norm(pose_cur[:2] - recent[-2].pose_xyyaw[:2])) if m >= 2 else last_moved
+    net_3 = float(np.linalg.norm(pose_cur[:2] - recent[0].pose_xyyaw[:2])) if m >= 3 else net_2
+    if (m >= 2 and net_2 < 0.20) or (m >= 3 and net_3 < 0.32):
+        lines.append(
+            f"Progress status: STALLED (last_moved={last_moved:.2f}m, net_disp={min(net_2, net_3):.2f}m; "
+            "break deadlock with a decisive detour/turn toward open space)."
+        )
+    elif last_moved < 0.16:
+        lines.append(
+            f"Progress status: LOW_PROGRESS (last_moved={last_moved:.2f}m; "
+            "commit decisively along the clear gap without oscillating)."
+        )
+    else:
+        lines.append(f"Progress status: NORMAL (last_moved={last_moved:.2f}m, steady progress).")
+    return "\n".join(lines)
+
+
 def build_vla_prompts(
     instruction: str,
     pose_xyyaw: np.ndarray,
@@ -289,6 +342,7 @@ def build_vla_prompts(
     subgoal_desc: Optional[str] = None,
     depth_summary: Optional[Dict[str, float]] = None,
     num_waypoints: int = 4,
+    history_desc: Optional[str] = None,
 ) -> Tuple[str, str]:
     """Construct concise, deterministic system & user prompts for Qwen2.5-VL-7B."""
     system_prompt = (
@@ -323,6 +377,8 @@ def build_vla_prompts(
         )
     if subgoal_desc:
         lines.append(f"Current active subgoal cue: {subgoal_desc}")
+    if history_desc:
+        lines.append(history_desc)
     if depth_summary:
         lines.append(
             f"Forward depth clearance summary: left={depth_summary['left_m']:.2f} m, "
@@ -512,6 +568,7 @@ class VLAPlanner:
         self._subgoal_idx: int = 0
         self._last_steer_sign: float = 0.0
         self._recent_poses: List[np.ndarray] = []
+        self._action_history: List[HistoryStep] = []
         self._hf_model = None
         self._hf_processor = None
 
@@ -540,11 +597,20 @@ class VLAPlanner:
         else:
             self._landmarks = []
 
+    def clear_history(self) -> None:
+        """Reset short-horizon state-action memory between episodes."""
+        self._recent_poses.clear()
+        self._action_history.clear()
+
+    def format_current_history(self, pose_xyyaw: np.ndarray) -> str:
+        """Format the current short-horizon state-action memory relative to `pose_xyyaw`."""
+        return format_motion_history(self._action_history, pose_xyyaw, max_steps=3)
+
     def reset_mission(self, instruction: str) -> List[SemanticLandmark]:
         """Parse natural-language instruction into an ordered semantic subgoal plan."""
         self._subgoal_idx = 0
         self._last_steer_sign = 0.0
-        self._recent_poses.clear()
+        self.clear_history()
         text = instruction.lower()
         base_lms = SCENE_LANDMARKS.get(self.scene_name, self._landmarks)
 
@@ -608,6 +674,7 @@ class VLAPlanner:
         t0 = time.perf_counter()
         active_lm = self._advance_subgoal(pose_xyyaw)
         depth_summary = summarize_depth_sectors(depth_frame, hit_alpha)
+        history_desc = self.format_current_history(pose_xyyaw)
 
         backend = self.cfg.backend.lower().strip()
         if backend == "mock":
@@ -615,9 +682,13 @@ class VLAPlanner:
                 instruction, rgb_uint8, pose_xyyaw, v_act, active_lm, depth_summary, depth_frame, hit_alpha
             )
         elif backend == "remote_api":
-            action = self._plan_remote_api(instruction, rgb_uint8, pose_xyyaw, v_act, active_lm, depth_summary)
+            action = self._plan_remote_api(
+                instruction, rgb_uint8, pose_xyyaw, v_act, active_lm, depth_summary, history_desc
+            )
         elif backend == "local_hf":
-            action = self._plan_local_hf(instruction, rgb_uint8, pose_xyyaw, v_act, active_lm, depth_summary)
+            action = self._plan_local_hf(
+                instruction, rgb_uint8, pose_xyyaw, v_act, active_lm, depth_summary, history_desc
+            )
         else:
             raise ValueError(f"Unknown VLA backend: {self.cfg.backend!r}")
 
@@ -626,6 +697,18 @@ class VLAPlanner:
         if action.parse_ok:
             self.num_parse_ok += 1
         self.total_latency_ms += action.latency_ms
+
+        if len(action.waypoints_ego) > 0:
+            self._action_history.append(
+                HistoryStep(
+                    pose_xyyaw=np.asarray(pose_xyyaw, dtype=np.float64).copy(),
+                    semantic_action=action.semantic_action,
+                    target_speed=float(action.target_speed),
+                    wp_end_ego=np.asarray(action.waypoints_ego[-1], dtype=np.float64).copy(),
+                )
+            )
+            if len(self._action_history) > 3:
+                self._action_history.pop(0)
         return action
 
     def _plan_mock(
@@ -836,6 +919,7 @@ class VLAPlanner:
         v_act: float,
         active_lm: Optional[SemanticLandmark],
         depth_summary: Dict[str, float],
+        history_desc: Optional[str] = None,
     ) -> VLAAction:
         """Query remote RTX 4090 Qwen2.5-VL-7B OpenAI-compatible HTTP endpoint."""
         import requests
@@ -843,7 +927,7 @@ class VLAPlanner:
         subgoal_name = active_lm.name if active_lm is not None else ""
         subgoal_desc = format_subgoal_desc(pose_xyyaw, active_lm)
 
-        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (Route A subgoal cue enabled)
+        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (Route A subgoal + motion memory)
         sys_p, usr_p = build_vla_prompts(
             instruction=instruction,
             pose_xyyaw=pose_xyyaw,
@@ -852,6 +936,7 @@ class VLAPlanner:
             subgoal_desc=subgoal_desc,
             depth_summary=depth_summary,
             num_waypoints=self.cfg.num_waypoints,
+            history_desc=history_desc,
         )
         img_b64 = encode_rgb_to_base64_jpeg(rgb_uint8)
         payload = {
@@ -922,6 +1007,7 @@ class VLAPlanner:
         v_act: float,
         active_lm: Optional[SemanticLandmark],
         depth_summary: Dict[str, float],
+        history_desc: Optional[str] = None,
     ) -> VLAAction:
         """Run Qwen2.5-VL-7B (+ optional M4-3 LoRA) directly in-process on RTX 4090."""
         import torch
@@ -930,7 +1016,7 @@ class VLAPlanner:
         subgoal_name = active_lm.name if active_lm is not None else ""
         subgoal_desc = format_subgoal_desc(pose_xyyaw, active_lm)
 
-        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (Route A subgoal cue enabled)
+        # Keep prompt schema 1-to-1 identical with collect_expert_data.py (Route A subgoal + motion memory)
         sys_p, usr_p = build_vla_prompts(
             instruction=instruction,
             pose_xyyaw=pose_xyyaw,
@@ -939,6 +1025,7 @@ class VLAPlanner:
             subgoal_desc=subgoal_desc,
             depth_summary=depth_summary,
             num_waypoints=self.cfg.num_waypoints,
+            history_desc=history_desc,
         )
         pil_img = Image.fromarray(np.asarray(rgb_uint8, dtype=np.uint8), mode="RGB")
         messages = [

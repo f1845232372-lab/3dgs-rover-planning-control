@@ -92,7 +92,7 @@ python -u tests_v4.py
    ```
 3. **V4 噪声/幻觉 VLA 严格单变量安全消融（`CBF OFF` vs `LQR+CBF` vs `MPPI+CBF`）**：
    ```powershell
-   python v4_closed_loop.py --cbf-ablation
+   python v4_closed_loop.py --ablation
    ```
 4. **V4 异步快慢系统蒙特卡洛压测（本地 Mock VLA，3 回合 `100%` 成功 / `0` 碰撞）**：
    ```powershell

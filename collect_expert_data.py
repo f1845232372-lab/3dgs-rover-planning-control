@@ -31,6 +31,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
+from async_vla_runtime import AsyncRuntimeConfig, AsyncSlowPlanner, SensorFrame
 from controller import (
     DiffDriveRover,
     GaussianCBFSafetyFilter,
@@ -55,12 +56,14 @@ from mppi_controller import GPU_MPPIController, MPPIConfig
 from planner import ReferenceTrajectory, plan_astar, shortcut_path, smooth_and_parameterize
 from renderer import CameraConfig
 from vla_planner import (
+    HistoryStep,
     SemanticLandmark,
     VLAConfig,
     VLAPlanner,
     build_reverse_landmarks,
     build_vla_prompts,
     default_instruction_for_scene,
+    format_motion_history,
     format_subgoal_desc,
     parse_vla_json_response,
     summarize_depth_sectors,
@@ -336,6 +339,7 @@ def _save_sample_record(
     reasoning: str,
     cbf_flag: bool,
     subgoal_desc: Optional[str] = None,
+    history_desc: Optional[str] = None,
     jpeg_quality: int = 88,
 ) -> dict:
     img_rel = f"images/{sample_id}.jpg"
@@ -353,6 +357,7 @@ def _save_sample_record(
         subgoal_desc=subgoal_desc,
         depth_summary=depth_sum,
         num_waypoints=len(wps_ego),
+        history_desc=history_desc,
     )
     task_done = (sem_act == "STOP")
     assistant_obj = {
@@ -384,6 +389,7 @@ def _save_sample_record(
             "semantic_action": sem_act,
             "cbf_intervened": bool(cbf_flag),
             "subgoal_desc": subgoal_desc,
+            "history_desc": history_desc,
         },
     }
 
@@ -613,6 +619,7 @@ def collect_expert_dataset(
         instruction = _sample_instruction(rng, scene_id, route_type)
         lm_tracker = _build_episode_subgoal_tracker(scene_id, route_type, instruction, goal, base_astar)
         active_lms = [lm_tracker._advance_subgoal(states_arr[t]) for t in range(len(states_arr))]
+        slow_stride_k = max(4, int(round(VLAConfig().slow_period_s / dt)))
         ep_records: List[dict] = []
         for k in sample_indices:
             t_cur = k * dt
@@ -620,6 +627,26 @@ def collect_expert_dataset(
                 renderer.set_dynamic_gaussians(*dyn_manager.gaussian_splats_at(t_cur + dyn_phase))
             rgb_f, depth_f, alpha_f = renderer.render_numpy(states_arr[k], use_median_depth=False)
             rgb_u8 = np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.uint8)
+
+            # Reconstruct exact 1..3 preceding slow ticks for short-horizon motion memory
+            hist_steps: List[HistoryStep] = []
+            for mult in (3, 2, 1):
+                kp = k - mult * slow_stride_k
+                if kp >= 0:
+                    wps_kp = extract_future_arc_waypoints(states_arr[:, :2], kp, states_arr[kp])
+                    rem_kp = float(np.hypot(goal[0] - states_arr[kp, 0], goal[1] - states_arr[kp, 1]))
+                    sa_kp, spd_kp, _ = label_semantic_action(
+                        wps_kp, vs[kp], rem_kp, cbf_intervened=cbf_flags[kp], near_hazard=near_hazards[kp]
+                    )
+                    hist_steps.append(
+                        HistoryStep(
+                            pose_xyyaw=states_arr[kp],
+                            semantic_action=sa_kp,
+                            target_speed=spd_kp,
+                            wp_end_ego=wps_kp[-1],
+                        )
+                    )
+            hist_desc = format_motion_history(hist_steps, states_arr[k], max_steps=3)
 
             wps_ego = extract_future_arc_waypoints(states_arr[:, :2], k, states_arr[k])
             rem_dist = float(np.hypot(goal[0] - states_arr[k, 0], goal[1] - states_arr[k, 1]))
@@ -648,6 +675,7 @@ def collect_expert_dataset(
                 reasoning=reason,
                 cbf_flag=cbf_flags[k],
                 subgoal_desc=sg_desc,
+                history_desc=hist_desc,
             )
             ep_records.append(rec)
 
@@ -708,6 +736,8 @@ def collect_dagger_dataset(
     img_width: int = 384,
     img_height: int = 288,
     dynamic_obstacles: bool = True,
+    max_unmapped: int = 1,
+    sim_latency_s: float = 0.64,
     oversample_dagger: int = 2,
     seed: int = 4090,
 ) -> Tuple[Path, Optional[Path], dict]:
@@ -736,19 +766,34 @@ def collect_dagger_dataset(
         dyn_manager = _make_dyn_manager(scene_id, enable=dynamic_obstacles)
         dyn_phase = float(rng.uniform(0.0, 10.0))
 
-        # Reference expert corridor solely to measure deviation (student VLA NEVER sees it)
-        global_astar = plan_astar(start, goal, occ_base, xs, ys)
-        renderer = GSplatRenderer(base_scene, cam_cfg=cam_cfg, backend=renderer_backend)
+        # Reference expert corridor + realistic unmapped crates matching MC evaluation
+        base_astar = plan_astar(start, goal, occ_base, xs, ys)
+        unmap_n = int(rng.integers(0, max_unmapped + 1)) if max_unmapped > 0 else 0
+        extra_scene, extra_obs = None, None
+        if unmap_n > 0:
+            extra_scene, extra_obs = build_unmapped_obstacles_along_path(
+                base_astar[:, 0], base_astar[:, 1], obs_2d, rover_cfg.radius,
+                count=unmap_n, seed=seed + ep * 37 + dagger_round * 101, dyn_manager=dyn_manager,
+            )
+        true_obs = merge_obstacles(obs_2d, extra_obs)
+        render_scene = merge_scenes(base_scene, extra_scene)
+        occ_true, _, _ = rasterize_occupancy_grid(true_obs, bounds=bounds, resolution=0.10, robot_radius=rover_cfg.radius)
+        try:
+            global_astar = plan_astar(start, goal, occ_true, xs, ys)
+        except Exception:
+            global_astar = base_astar
+
+        renderer = GSplatRenderer(render_scene, cam_cfg=cam_cfg, backend=renderer_backend)
         init_yaw = 1.15 if scene_id == "warehouse" else 0.70
         init_state = np.array(
             [
-                start[0] + float(rng.uniform(-0.12, 0.12)),
-                start[1] + float(rng.uniform(-0.12, 0.12)),
-                init_yaw + float(rng.uniform(-0.20, 0.20)),
+                start[0] + float(rng.uniform(-0.15, 0.15)),
+                start[1] + float(rng.uniform(-0.15, 0.15)),
+                init_yaw + float(rng.uniform(-0.25, 0.25)),
             ],
             dtype=np.float64,
         )
-        c_init, _, _ = obs_2d.query_clearance_and_grad(init_state[:2], robot_radius=rover_cfg.radius)
+        c_init, _, _ = true_obs.query_clearance_and_grad(init_state[:2], robot_radius=rover_cfg.radius)
         if c_init < 0.12:
             init_state = np.array([start[0], start[1], init_yaw], dtype=np.float64)
         rover = DiffDriveRover(init_state, rover_cfg)
@@ -770,113 +815,160 @@ def collect_dagger_dataset(
             vla.goal_xy = goal
         else:
             vla = VLAPlanner(cfg=ep_vcfg, scene_name=scene_id, goal_xy=goal)
-        instruction = default_instruction_for_scene(scene_id)
+        instruction = _sample_instruction(rng, scene_id, "forward")
         vla.reset_mission(instruction)
 
-        mppi = GPU_MPPIController(rover_cfg, obs_2d, bounds=bounds)
+        acfg = AsyncRuntimeConfig(
+            mode="sim_delayed" if sim_latency_s > 1e-4 else "sync",
+            slow_period_s=ep_vcfg.slow_period_s,
+            sim_latency_s=float(max(0.0, sim_latency_s)),
+            seed=seed + ep,
+        )
+        async_planner = AsyncSlowPlanner(vla, cfg=acfg)
+        mppi = GPU_MPPIController(
+            rover_cfg, true_obs, bounds=bounds,
+            cfg=MPPIConfig(w_pos=11.0, w_terminal=3.5, static_soft_margin=0.20, static_hard_margin=0.06),
+        )
         cbf = GaussianCBFSafetyFilter(rover_cfg)
 
         local_traj: Optional[ReferenceTrajectory] = None
         local_start_k = 0
-        slow_steps = max(4, int(round(ep_vcfg.slow_period_s / dt)))
         max_steps = 1250
         u_prev = (0.0, 0.0)
         last_label_k = -100
+        last_labeled_xy: Optional[np.ndarray] = None
+        same_spot_count = 0
         ep_dagger = 0
         col_steps = 0
+        dummy_u8 = np.zeros((1, 1, 3), dtype=np.uint8)
 
-        for k in range(max_steps):
-            t_cur = k * dt
-            dyn_obs = dyn_manager.states_at(t_cur + dyn_phase) if dyn_manager is not None else None
-            if dyn_manager is not None:
-                renderer.set_dynamic_gaussians(*dyn_manager.gaussian_splats_at(t_cur + dyn_phase))
+        try:
+            for k in range(max_steps):
+                t_cur = k * dt
+                dyn_obs = dyn_manager.states_at(t_cur + dyn_phase) if dyn_manager is not None else None
+                if dyn_manager is not None:
+                    renderer.set_dynamic_gaussians(*dyn_manager.gaussian_splats_at(t_cur + dyn_phase))
 
-            need_slow = (local_traj is None or k % slow_steps == 0)
-            rgb_f = depth_f = alpha_f = None
-            if need_slow:
-                rgb_f, depth_f, alpha_f = renderer.render_numpy(rover.state, use_median_depth=False)
-                rgb_u8 = np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.uint8)
-                act = vla.plan(instruction, rgb_u8, rover.state, rover.v_act, depth_f, alpha_f)
-                local_traj = vla_action_to_local_trajectory(rover.state, rover.v_act, act, dt=dt)
-                local_start_k = k
-
-            assert local_traj is not None
-            idx_loc = min(k - local_start_k, len(local_traj.t) - 1)
-            u_nom = mppi.compute_control(
-                rover.state, rover.v_act, rover.omega_act, local_traj, idx_loc, dyn_obs=dyn_obs, u_prev=u_prev
-            )
-            v_s, w_s, intervened, min_clr_k = cbf.filter(
-                rover.state, u_nom, obs_2d, u_prev=u_prev, dyn_obs=dyn_obs
-            )
-            v_s, w_s = apply_rate_and_grip_limits(
-                (v_s, w_s), u_prev, dt, rover_cfg, emergency=(intervened and min_clr_k < 0.08)
-            )
-            u_prev = (v_s, w_s)
-
-            true_clr, _, _ = obs_2d.query_clearance_and_grad(rover.state[:2], robot_radius=rover_cfg.radius)
-            if true_clr < 0.0:
-                col_steps += 1
-
-            dev_m = float(np.min(np.linalg.norm(global_astar - rover.state[:2], axis=1)))
-            should_label = need_slow or ((intervened or dev_m > 0.30) and (k - last_label_k) >= 6)
-            if should_label:
-                try:
-                    corr_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_base, xs, ys)
-                    corr_pruned = shortcut_path(
-                        corr_astar, obs_2d, robot_radius=rover_cfg.radius, safety_margin=0.16,
-                        occ_grid=occ_base, xs=xs, ys=ys,
-                    )
-                    corr_traj = smooth_and_parameterize(
-                        corr_pruned, dt=dt, v_max=1.05, a_max=0.95, a_lat_max=0.85,
-                        v_start=max(0.15, rover.v_act), init_heading=float(rover.state[2]),
-                    )
-                    if rgb_f is None:
-                        rgb_f, depth_f, alpha_f = renderer.render_numpy(rover.state, use_median_depth=False)
+                # Capture pre-decision motion history so DAgger prompt matches inference 1-to-1
+                hist_desc_before = vla.format_current_history(rover.state)
+                will_submit = async_planner.needs_vlm_frame(t_cur)
+                rgb_f = depth_f = alpha_f = None
+                if will_submit:
+                    rgb_f, depth_f, alpha_f = renderer.render_numpy(rover.state, use_median_depth=False)
                     rgb_u8 = np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.uint8)
-                    corr_xy = np.column_stack([corr_traj.x, corr_traj.y])
-                    wps_ego = extract_future_arc_waypoints(corr_xy, 0, rover.state)
-                    rem_dist = float(np.hypot(goal[0] - rover.state[0], goal[1] - rover.state[1]))
-                    sem_act, tgt_spd, reason = label_semantic_action(
-                        wps_ego, max(rover.v_act, 0.40), rem_dist,
-                        cbf_intervened=intervened, near_hazard=(dev_m > 0.30 or intervened),
-                    )
-                    if intervened or dev_m > 0.30:
-                        reason = f"DAgger recovery (dev={dev_m:.2f}m): " + reason
-                    active_lm = vla._advance_subgoal(rover.state)
-                    sg_desc = format_subgoal_desc(rover.state, active_lm)
-                    sid = f"dagger_r{dagger_round}_ep{ep:03d}_k{k:04d}"
-                    rec = _save_sample_record(
-                        img_dir=img_dir,
-                        sample_id=sid,
-                        episode_id=10000 * dagger_round + ep,
-                        source=f"dagger_r{dagger_round}",
-                        scene_id=scene_id,
-                        instruction=instruction,
-                        pose=rover.state,
-                        goal=goal,
-                        t_s=t_cur,
-                        v_act=rover.v_act,
-                        rgb_uint8=rgb_u8,
-                        depth_frame=depth_f,
-                        hit_alpha=alpha_f,
-                        wps_ego=wps_ego,
-                        sem_act=sem_act,
-                        tgt_speed=tgt_spd,
-                        reasoning=reason,
-                        cbf_flag=intervened,
-                        subgoal_desc=sg_desc,
-                    )
-                    dagger_records.append(rec)
-                    last_label_k = k
-                    ep_dagger += 1
-                except Exception:
-                    pass
+                else:
+                    rgb_u8 = dummy_u8
 
-            rover.step(v_s, w_s, dt)
-            if float(np.hypot(rover.state[0] - goal[0], rover.state[1] - goal[1])) < 0.45:
-                break
+                frame = SensorFrame(
+                    timestamp_s=t_cur,
+                    pose_belief=rover.state.copy(),
+                    v_act=rover.v_act,
+                    omega_act=rover.omega_act,
+                    rgb_uint8=rgb_u8,
+                    depth_frame=depth_f,
+                    hit_alpha=alpha_f,
+                )
+                new_act, _, is_new_plan = async_planner.step(frame, instruction)
+                if is_new_plan and new_act is not None:
+                    local_traj = vla_action_to_local_trajectory(rover.state, rover.v_act, new_act, dt=dt)
+                    local_start_k = k
 
-        print(f"[DAgger R{dagger_round} EP {ep + 1}/{num_episodes}] scene={scene_id} labeled={ep_dagger} col={col_steps}")
+                if local_traj is None:
+                    # Wait briefly until initial delayed action arrives
+                    u_nom = (0.0, 0.0)
+                else:
+                    idx_loc = min(k - local_start_k, len(local_traj.t) - 1)
+                    u_nom = mppi.compute_control(
+                        rover.state, rover.v_act, rover.omega_act, local_traj, idx_loc, dyn_obs=dyn_obs, u_prev=u_prev
+                    )
+                v_s, w_s, intervened, min_clr_k = cbf.filter(
+                    rover.state, u_nom, true_obs, u_prev=u_prev, dyn_obs=dyn_obs
+                )
+                v_s, w_s = apply_rate_and_grip_limits(
+                    (v_s, w_s), u_prev, dt, rover_cfg, emergency=(intervened and min_clr_k < 0.08)
+                )
+                u_prev = (v_s, w_s)
+
+                true_clr, _, _ = true_obs.query_clearance_and_grad(rover.state[:2], robot_radius=rover_cfg.radius)
+                if true_clr < 0.0:
+                    col_steps += 1
+
+                dev_m = float(np.min(np.linalg.norm(global_astar - rover.state[:2], axis=1)))
+                is_stalled_hist = ("STALLED" in hist_desc_before)
+                should_label = will_submit or ((intervened or dev_m > 0.30 or is_stalled_hist) and (k - last_label_k) >= 6)
+                if should_label:
+                    # Prevent flooding the dataset with dozens of duplicate frames at one stuck coordinate
+                    if last_labeled_xy is not None and float(np.linalg.norm(rover.state[:2] - last_labeled_xy)) < 0.15:
+                        same_spot_count += 1
+                    else:
+                        same_spot_count = 0
+                    if same_spot_count < 3:
+                        try:
+                            corr_astar = plan_astar((float(rover.state[0]), float(rover.state[1])), goal, occ_true, xs, ys)
+                            corr_pruned = shortcut_path(
+                                corr_astar, true_obs, robot_radius=rover_cfg.radius, safety_margin=0.16,
+                                occ_grid=occ_true, xs=xs, ys=ys,
+                            )
+                            corr_traj = smooth_and_parameterize(
+                                corr_pruned, dt=dt, v_max=1.05, a_max=0.95, a_lat_max=0.85,
+                                v_start=max(0.25, rover.v_act), init_heading=float(rover.state[2]),
+                            )
+                            if rgb_f is None:
+                                rgb_f, depth_f, alpha_f = renderer.render_numpy(rover.state, use_median_depth=False)
+                            rgb_u8_lbl = np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.uint8)
+                            corr_xy = np.column_stack([corr_traj.x, corr_traj.y])
+                            wps_ego = extract_future_arc_waypoints(corr_xy, 0, rover.state)
+                            rem_dist = float(np.hypot(goal[0] - rover.state[0], goal[1] - rover.state[1]))
+                            sem_act, tgt_spd, reason = label_semantic_action(
+                                wps_ego, max(rover.v_act, 0.52), rem_dist,
+                                cbf_intervened=intervened, near_hazard=(dev_m > 0.30 or intervened or is_stalled_hist),
+                            )
+                            if is_stalled_hist:
+                                reason = "DAgger stall-escape: " + reason
+                            elif intervened or dev_m > 0.30:
+                                reason = f"DAgger recovery (dev={dev_m:.2f}m): " + reason
+                            active_lm = vla._advance_subgoal(rover.state)
+                            sg_desc = format_subgoal_desc(rover.state, active_lm)
+                            sid = f"dagger_r{dagger_round}_ep{ep:03d}_k{k:04d}"
+                            rec = _save_sample_record(
+                                img_dir=img_dir,
+                                sample_id=sid,
+                                episode_id=10000 * dagger_round + ep,
+                                source=f"dagger_r{dagger_round}",
+                                scene_id=scene_id,
+                                instruction=instruction,
+                                pose=rover.state,
+                                goal=goal,
+                                t_s=t_cur,
+                                v_act=rover.v_act,
+                                rgb_uint8=rgb_u8_lbl,
+                                depth_frame=depth_f,
+                                hit_alpha=alpha_f,
+                                wps_ego=wps_ego,
+                                sem_act=sem_act,
+                                tgt_speed=tgt_spd,
+                                reasoning=reason,
+                                cbf_flag=intervened,
+                                subgoal_desc=sg_desc,
+                                history_desc=hist_desc_before,
+                            )
+                            dagger_records.append(rec)
+                            last_label_k = k
+                            last_labeled_xy = rover.state[:2].copy()
+                            ep_dagger += 1
+                        except Exception:
+                            pass
+
+                rover.step(v_s, w_s, dt)
+                if float(np.hypot(rover.state[0] - goal[0], rover.state[1] - goal[1])) < 0.45:
+                    break
+        finally:
+            async_planner.close()
+
+        print(
+            f"[DAgger R{dagger_round} EP {ep + 1}/{num_episodes}] scene={scene_id} unmap={unmap_n} "
+            f"lat={sim_latency_s:.2f}s labeled={ep_dagger} col={col_steps}"
+        )
 
     dagger_path = out_dir / f"dagger_round{dagger_round}.jsonl"
     _write_jsonl(dagger_path, dagger_records)
@@ -918,6 +1010,7 @@ def parse_args() -> argparse.Namespace:
     # DAgger student options
     parser.add_argument("--dagger-round", type=int, default=1)
     parser.add_argument("--dagger-oversample", type=int, default=2)
+    parser.add_argument("--sim-latency", type=float, default=0.64, help="Simulated slow latency during DAgger rollouts (s)")
     parser.add_argument("--vla-backend", type=str, default="mock", choices=["mock", "remote_api", "local_hf"])
     parser.add_argument("--vla-model", type=str, default="Qwen/Qwen2.5-VL-7B-Instruct")
     parser.add_argument("--vla-url", type=str, default="http://127.0.0.1:8000/v1/chat/completions")
@@ -964,6 +1057,8 @@ if __name__ == "__main__":
             img_width=args.img_width,
             img_height=args.img_height,
             dynamic_obstacles=not args.no_dynamic,
+            max_unmapped=min(args.max_unmapped, 1),
+            sim_latency_s=args.sim_latency,
             oversample_dagger=args.dagger_oversample,
             seed=args.seed,
         )

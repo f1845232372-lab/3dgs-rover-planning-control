@@ -188,14 +188,19 @@ class GaussianCBFSafetyFilter:
         self,
         cfg: RoverConfig,
         l_cbf: float = 0.16,
-        gamma: float = 2.8,
+        gamma: float = 3.5,
+        gamma_dyn: float = 2.8,
         activation_dist: float = 0.40,
-        safety_buffer: float = 0.02,
+        safety_buffer: float = 0.025,
+        hard_buffer: float = 0.008,
     ) -> None:
         self.cfg = cfg
         self.l_cbf = l_cbf
         self.gamma = gamma
+        self.gamma_dyn = gamma_dyn
         self.activation_dist = activation_dist
+        self.safety_buffer = safety_buffer
+        self.hard_buffer = min(hard_buffer, safety_buffer)
         self.eff_radius = cfg.radius + safety_buffer
 
     def filter(
@@ -207,6 +212,10 @@ class GaussianCBFSafetyFilter:
         dyn_obs: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
     ) -> Tuple[float, float, bool, float]:
         """Project nominal command `[v_nom, omega_nom]` onto the CBF-safe control set.
+
+        Uses narrow-corridor symmetry suppression and a heavily penalized soft-buffer slack
+        (strictly bounded so the physical hull `cfg.radius + hard_buffer` is never breached)
+        to prevent narrow-doorway deadlocks while preserving 0-collision safety.
 
         Returns:
             v_safe, omega_safe, intervened, min_axle_clearance
@@ -232,8 +241,11 @@ class GaussianCBFSafetyFilter:
 
         A_rows = []
         b_rows = []
+        slack_scales = []
         closest_h = float("inf")
         closest_n = None
+        has_left_wall = False
+        has_right_wall = False
 
         if len(obstacles.centers) > 0 and obstacles.kdtree is not None:
             max_bound = float(np.max(obstacles.bound_radii))
@@ -256,21 +268,31 @@ class GaussianCBFSafetyFilter:
                         h_act_f = h_act_f[order]
                         g_act_f = g_act_f[order]
 
+                    # Detect opposing walls on both sides (narrow gate / doorway)
+                    close_mask = h_act_f < 0.24
+                    if np.any(close_mask):
+                        g_close = g_act_f[close_mask]
+                        cross_vals = heading[0] * g_close[:, 1] - heading[1] * g_close[:, 0]
+                        has_left_wall = bool(np.any(cross_vals > 0.25))
+                        has_right_wall = bool(np.any(cross_vals < -0.25))
+
                     # Also enforce axle center clearance so rear of chassis never clips while turning
                     dists_a, grads_a = obstacles.batch_distance_and_grad(p_axle, act_idx)
                     h_act_a = dists_a - self.eff_radius
 
                     A_rows.append(g_act_f @ J)
                     b_rows.append(self.gamma * h_act_f)
+                    slack_scales.append(np.ones(len(act_idx), dtype=np.float64))
                     A_rows.append(np.column_stack([grads_a @ heading, np.zeros(len(act_idx))]))
                     b_rows.append(self.gamma * h_act_a)
+                    slack_scales.append(np.ones(len(act_idx), dtype=np.float64))
 
                     c_i = int(np.argmin(h_act_f))
                     if float(h_act_f[c_i]) < closest_h:
                         closest_h = float(h_act_f[c_i])
                         closest_n = g_act_f[c_i]
 
-        # Velocity-aware dynamic CBF constraints: h_dot = g . v_robot - g . v_obs >= -gamma * h
+        # Velocity-aware dynamic CBF constraints: h_dot = g . v_robot - g . v_obs >= -gamma_dyn * h
         if dyn_obs is not None and len(dyn_obs[0]) > 0:
             d_centers, d_vels, d_radii = dyn_obs
             for m in range(len(d_centers)):
@@ -288,9 +310,11 @@ class GaussianCBFSafetyFilter:
                     g_a = diff_a / max(dist_a, 1e-6)
                     h_da = dist_a - (self.eff_radius + float(d_radii[m]))
                     A_rows.append((g_f @ J).reshape(1, 2))
-                    b_rows.append(np.array([self.gamma * h_df - float(np.dot(g_f, d_vels[m]))]))
+                    b_rows.append(np.array([self.gamma_dyn * h_df - float(np.dot(g_f, d_vels[m]))]))
+                    slack_scales.append(np.array([0.0], dtype=np.float64))  # Dynamic AGVs stay strictly unrelaxed
                     A_rows.append(np.array([[float(np.dot(g_a, heading)), 0.0]]))
-                    b_rows.append(np.array([self.gamma * h_da - float(np.dot(g_a, d_vels[m]))]))
+                    b_rows.append(np.array([self.gamma_dyn * h_da - float(np.dot(g_a, d_vels[m]))]))
+                    slack_scales.append(np.array([0.0], dtype=np.float64))
                     if h_df < closest_h:
                         closest_h = float(h_df)
                         closest_n = g_f
@@ -300,52 +324,99 @@ class GaussianCBFSafetyFilter:
 
         A_ub = np.vstack(A_rows)
         b_ub = np.concatenate(b_rows)
+        s_vec = np.concatenate(slack_scales)
 
         # Fast-path: if nominal control already satisfies all CBF constraints, skip QP
         if np.all(A_ub @ u0 + b_ub >= -1e-6):
             return float(u0[0]), float(u0[1]), False, min_axle_clr
 
-        # Break head-on symmetry so reactive CBF steers smoothly around unmapped obstacles
+        # Break head-on symmetry in open space, but suppress blind kicks inside narrow two-sided gates
+        in_narrow_corridor = has_left_wall and has_right_wall
         u_pref = u0.copy()
-        if closest_n is not None and closest_h < 0.28:
+        if (not in_narrow_corridor) and closest_n is not None and closest_h < 0.28:
             head_on = float(np.dot(closest_n, heading))
             if head_on < -0.35:
                 cross_z = heading[0] * closest_n[1] - heading[1] * closest_n[0]
                 steer_dir = 1.0 if cross_z >= 0.0 else -1.0
-                u_pref[1] = float(np.clip(u0[1] + 1.4 * steer_dir, -self.cfg.omega_max, self.cfg.omega_max))
+                u_pref[1] = float(np.clip(u0[1] + 1.25 * steer_dir, -self.cfg.omega_max, self.cfg.omega_max))
+
+        # Soft-buffer slack smoothly relaxes at most (safety_buffer - hard_buffer) on static walls,
+        # shrinking linearly to zero as axle clearance approaches hard_buffer so physical hull is never breached.
+        relax_dist = float(
+            np.clip(min_axle_clr - self.hard_buffer, 0.0, max(0.0, self.safety_buffer - self.hard_buffer))
+        )
+        allow_slack = (relax_dist > 1e-4) and bool(np.any(s_vec > 0.0))
+        delta_max = float(self.gamma * relax_dist) if allow_slack else 0.0
 
         # Prefer steering smoothly around obstacles without violent single-step yaw snaps
-        w_v, w_w = 3.0, 0.40
-        w_sw = 0.45 if u_prev is not None else 0.0
+        w_v, w_w = 3.2, 0.36
+        w_sw = 0.40 if u_prev is not None else 0.0
         w_ref_prev = float(u_prev[1]) if u_prev is not None else float(u_pref[1])
 
-        def obj(u: np.ndarray) -> float:
-            dv = u[0] - u_pref[0]
-            dw = u[1] - u_pref[1]
-            dw_prev = u[1] - w_ref_prev
-            return 0.5 * (w_v * dv * dv + w_w * dw * dw + w_sw * dw_prev * dw_prev)
+        if delta_max > 1e-6:
+            A_aug = np.column_stack([A_ub, s_vec])
+            w_dq, w_dl = 180.0, 1.5
+            z0 = np.array([u_pref[0], u_pref[1], 0.0], dtype=np.float64)
 
-        def jac(u: np.ndarray) -> np.ndarray:
-            return np.array(
-                [
-                    w_v * (u[0] - u_pref[0]),
-                    w_w * (u[1] - u_pref[1]) + w_sw * (u[1] - w_ref_prev),
-                ],
-                dtype=np.float64,
-            )
+            def obj(z: np.ndarray) -> float:
+                dv = z[0] - u_pref[0]
+                dw = z[1] - u_pref[1]
+                dw_prev = z[1] - w_ref_prev
+                dl = z[2]
+                return 0.5 * (w_v * dv * dv + w_w * dw * dw + w_sw * dw_prev * dw_prev + w_dq * dl * dl) + w_dl * dl
 
-        constraints = {
-            "type": "ineq",
-            "fun": lambda u: A_ub @ u + b_ub,
-            "jac": lambda u: A_ub,
-        }
-        bounds = [(self.cfg.v_min, self.cfg.v_max), (-self.cfg.omega_max, self.cfg.omega_max)]
+            def jac(z: np.ndarray) -> np.ndarray:
+                return np.array(
+                    [
+                        w_v * (z[0] - u_pref[0]),
+                        w_w * (z[1] - u_pref[1]) + w_sw * (z[1] - w_ref_prev),
+                        w_dq * z[2] + w_dl,
+                    ],
+                    dtype=np.float64,
+                )
 
-        res = minimize(obj, u_pref, jac=jac, bounds=bounds, constraints=constraints, method="SLSQP")
-        if res.success:
-            u_safe = res.x
+            constraints = {
+                "type": "ineq",
+                "fun": lambda z: A_aug @ z + b_ub,
+                "jac": lambda z: A_aug,
+            }
+            bounds = [
+                (self.cfg.v_min, self.cfg.v_max),
+                (-self.cfg.omega_max, self.cfg.omega_max),
+                (0.0, delta_max),
+            ]
+            res = minimize(obj, z0, jac=jac, bounds=bounds, constraints=constraints, method="SLSQP")
+            if res.success:
+                u_safe = res.x[:2]
+            else:
+                u_safe = np.array([0.0, u_pref[1]], dtype=np.float64)
         else:
-            u_safe = np.array([0.0, u_pref[1]], dtype=np.float64)
+            def obj_hard(u: np.ndarray) -> float:
+                dv = u[0] - u_pref[0]
+                dw = u[1] - u_pref[1]
+                dw_prev = u[1] - w_ref_prev
+                return 0.5 * (w_v * dv * dv + w_w * dw * dw + w_sw * dw_prev * dw_prev)
+
+            def jac_hard(u: np.ndarray) -> np.ndarray:
+                return np.array(
+                    [
+                        w_v * (u[0] - u_pref[0]),
+                        w_w * (u[1] - u_pref[1]) + w_sw * (u[1] - w_ref_prev),
+                    ],
+                    dtype=np.float64,
+                )
+
+            constraints = {
+                "type": "ineq",
+                "fun": lambda u: A_ub @ u + b_ub,
+                "jac": lambda u: A_ub,
+            }
+            bounds = [(self.cfg.v_min, self.cfg.v_max), (-self.cfg.omega_max, self.cfg.omega_max)]
+            res = minimize(obj_hard, u_pref, jac=jac_hard, bounds=bounds, constraints=constraints, method="SLSQP")
+            if res.success:
+                u_safe = res.x
+            else:
+                u_safe = np.array([0.0, u_pref[1]], dtype=np.float64)
 
         intervened = bool(np.linalg.norm(u_safe - u0) > 1e-3)
         return float(u_safe[0]), float(u_safe[1]), intervened, min_axle_clr

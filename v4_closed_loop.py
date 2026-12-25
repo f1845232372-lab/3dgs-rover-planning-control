@@ -342,7 +342,7 @@ def run_v4_episode(
     else:
         vla._subgoal_idx = 0
         vla._last_steer_sign = 0.0
-        vla._recent_poses.clear()
+        vla.clear_history()
     async_planner = AsyncSlowPlanner(vla, cfg=acfg)
 
     mppi = None
@@ -351,7 +351,7 @@ def run_v4_episode(
         mppi_cfg = MPPIConfig(
             w_pos=11.0,
             w_terminal=3.5,
-            static_soft_margin=0.25,
+            static_soft_margin=0.20,
             static_hard_margin=0.06,
         )
         mppi = GPU_MPPIController(
@@ -450,10 +450,12 @@ def run_v4_episode(
             # ---- SLOW SYSTEM (Async / Delayed / Sync): SensorFrame -> AsyncSlowPlanner ----
             if vcfg.backend == "mock":
                 vlm_rgb = np.clip(rgb_frame * 255.0, 0.0, 255.0).astype(np.uint8)
-            else:
+            elif async_planner.needs_vlm_frame(t_cur):
                 vlm_rgb = renderer.render_vlm_rgb(
                     rover.state, width=vcfg.vlm_image_width, height=vcfg.vlm_image_height
                 )
+            else:
+                vlm_rgb = np.zeros((1, 1, 3), dtype=np.uint8)
 
             frame = SensorFrame(
                 timestamp_s=t_cur,
@@ -472,7 +474,7 @@ def run_v4_episode(
                 slow_actions.append(new_act)
                 slow_poses.append(belief_state.copy())
 
-                if len(keyframe_rgb) < 8 and (len(slow_actions) == 1 or len(slow_actions) % 5 == 0 or new_act.task_complete):
+                if len(keyframe_rgb) < 120:
                     tag = f"t={t_cur:.1f}s | {new_act.semantic_action} | {new_act.subgoal_name}"
                     keyframe_rgb.append((t_cur, np.clip(rgb_frame, 0.0, 1.0), tag))
 
@@ -568,6 +570,9 @@ def run_v4_episode(
             if d_goal < 0.45:
                 success = True
                 reason_stop = "goal_reached"
+                if (not keyframe_rgb) or (t_cur - keyframe_rgb[-1][0] > 0.25):
+                    tag_end = f"t={t_cur:.1f}s | GOAL_REACHED"
+                    keyframe_rgb.append((t_cur, np.clip(rgb_frame, 0.0, 1.0), tag_end))
                 break
 
             # Real-time RTF=1.0 pacing when running non-blocking threaded VLM inference on fast GPUs
@@ -818,9 +823,13 @@ def render_v4_dashboard(res: V4EpisodeResult, save_path: Path) -> Path:
     ax2d.set_title(f"V4 Fast-Slow ({res.label} | {res.async_mode} | {res.backend.upper()} -> MPPI+CBF)")
     ax2d.legend(loc="upper left", fontsize=7.5, framealpha=0.88)
 
-    # 2. Top-Right: 2x2 Mosaic of FPV Keyframes seen by Slow VLA
+    # 2. Top-Right: 2x2 Mosaic of FPV Keyframes uniformly sampled across the full episode
     gs_sub = fig.add_gridspec(2, 2, left=0.54, right=0.97, top=0.93, bottom=0.54, wspace=0.08, hspace=0.22)
-    frames_show = res.keyframe_rgb[:4]
+    if len(res.keyframe_rgb) > 4:
+        pick_idx = np.linspace(0, len(res.keyframe_rgb) - 1, 4, dtype=int)
+        frames_show = [res.keyframe_rgb[int(j)] for j in pick_idx]
+    else:
+        frames_show = list(res.keyframe_rgb)
     for i in range(4):
         ax_k = fig.add_subplot(gs_sub[i // 2, i % 2])
         if i < len(frames_show):

@@ -71,7 +71,7 @@ flowchart LR
 
 ### 2.1 Single-Variable Safety Ablation under Noisy / Hallucinating VLA
 
-在同一随机种子、同一 4D 移动 AGV 集群与同一带高斯噪声/方向幻觉的 VLA 输出下，对比三种快系统底层配置（运行 `python v4_closed_loop.py --cbf-ablation` 复现）：
+在同一随机种子、同一 4D 移动 AGV 集群与同一带高斯噪声/方向幻觉的 VLA 输出下，对比三种快系统底层配置（运行 `python v4_closed_loop.py --ablation` 复现）：
 
 ![V4 Single-Variable Safety Ablation under Noisy VLA](assets/v4_cbf_safety_ablation.png)
 
@@ -211,7 +211,7 @@ flowchart LR
 - **本地验证（Windows / Linux + CUDA）**：
   ```powershell
   python -u tests_v4.py
-  python v4_closed_loop.py --cbf-ablation
+  python v4_closed_loop.py --ablation
   python v4_closed_loop.py --vla-backend mock --scene warehouse --dynamic-obstacles --async-mode sim_delayed --sim-latency 0.6 --monte-carlo 3
   python main.py --ply data\real_scenes\playroom_aligned_local.ply --auto-scale --controller lqr
   ```
