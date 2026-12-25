@@ -295,13 +295,13 @@ def label_semantic_action(
     """Derive discrete `semantic_action`, `target_speed`, and concise reasoning from expert kinematics."""
     if rem_dist_m < 0.45 and abs(v_act) < 0.25:
         return "STOP", 0.0, "Arrived at destination; command stop."
-    if abs(v_act) < 0.14 and rem_dist_m > 0.65:
-        return "YIELD", 0.20, "Waiting briefly for clear passage around nearby obstacle."
+    if cbf_intervened and near_hazard and abs(v_act) < 0.10 and rem_dist_m > 0.65:
+        return "YIELD", 0.35, "Yielding briefly while CBF-QP clears nearby hazard."
 
     end_x = max(float(wps_ego[-1, 0]), 0.15)
     end_y = float(wps_ego[-1, 1])
     ang = float(np.arctan2(end_y, end_x))
-    tgt_speed = float(np.clip(max(v_act, 0.35), 0.25, 1.08))
+    tgt_speed = float(np.clip(max(v_act, 0.52), 0.45, 1.08))
     if rem_dist_m < 1.2:
         tgt_speed = min(tgt_speed, max(0.30, 0.65 * rem_dist_m))
 

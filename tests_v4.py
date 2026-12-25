@@ -31,7 +31,9 @@ from gaussian_scene import (
     voxel_downsample_scene,
 )
 from gsplat_renderer import GSplatRenderer, has_gsplat
+from renderer import CameraConfig
 from vla_planner import (
+    VLAAction,
     VLAConfig,
     VLAPlanner,
     build_reverse_landmarks,
@@ -40,6 +42,7 @@ from vla_planner import (
     ego_to_world_waypoints,
     format_subgoal_desc,
     parse_vla_json_response,
+    vla_action_to_local_trajectory,
     world_to_ego_waypoints,
 )
 
@@ -121,7 +124,7 @@ def test_m4_1_large_voxel_downsample() -> None:
 def test_m4_1_gsplat_renderer() -> None:
     print("\n--- [Test 3/4] M4-1 GSplatRenderer Unified API + Autograd + High-Res VLM Frame ---")
     scene = create_warehouse_3dgs_scene(seed=42)
-    ren = GSplatRenderer(scene, backend="auto")
+    ren = GSplatRenderer(scene, cam_cfg=CameraConfig(width=64, height=48, chunk_size=128), backend="auto")
     print(f"  has_gsplat={has_gsplat()} | active backend={ren.backend} | device={ren.device}")
 
     pose = torch.tensor([1.2, 1.4, 1.15], dtype=torch.float32, device=ren.device, requires_grad=True)
@@ -134,6 +137,9 @@ def test_m4_1_gsplat_renderer() -> None:
     loss.backward()
     assert pose.grad is not None and torch.isfinite(pose.grad).all()
     print(f"  Autograd pose.grad = {pose.grad.detach().cpu().numpy().round(5)}")
+    del rgb, depth, alpha, loss
+    if ren.device.type == "cuda":
+        torch.cuda.empty_cache()
 
     # High-res VLM RGB frame
     t0 = time.perf_counter()
@@ -194,6 +200,37 @@ def test_m4_2_vla_json_and_coords() -> None:
     assert "Current active subgoal cue:" in usr_sg and "gate_1" in usr_sg
     rev_lms = build_reverse_landmarks("warehouse", (1.2, 1.4))
     assert rev_lms[0].name == "gate_2" and rev_lms[-1].name == "start_goal" and rev_lms[-1].xy == (1.2, 1.4)
+
+    # Verify non-stop long YIELD arcs enforce cruise floor >= 0.50 m/s while STOP and short holds stay cautious
+    long_ego = np.array([[0.5, 0.0], [1.0, 0.0], [1.5, 0.0], [2.0, 0.0]], dtype=np.float64)
+    yield_long = VLAAction(
+        waypoints_ego=long_ego,
+        waypoints_world=ego_to_world_waypoints(pose, long_ego),
+        semantic_action="YIELD",
+        target_speed=0.20,
+    )
+    traj_long = vla_action_to_local_trajectory(pose, 0.0, yield_long, dt=0.04)
+    assert float(np.max(traj_long.v)) >= 0.50, f"Expected cruise floor >= 0.50, got {float(np.max(traj_long.v)):.3f}"
+
+    short_ego = np.array([[0.20, 0.0], [0.40, 0.0]], dtype=np.float64)
+    yield_short = VLAAction(
+        waypoints_ego=short_ego,
+        waypoints_world=ego_to_world_waypoints(pose, short_ego),
+        semantic_action="YIELD",
+        target_speed=0.20,
+    )
+    traj_short = vla_action_to_local_trajectory(pose, 0.0, yield_short, dt=0.04)
+    assert float(np.max(traj_short.v)) <= 0.30, f"Expected short hold <= 0.30, got {float(np.max(traj_short.v)):.3f}"
+
+    stop_act = VLAAction(
+        waypoints_ego=long_ego,
+        waypoints_world=ego_to_world_waypoints(pose, long_ego),
+        semantic_action="STOP",
+        target_speed=0.0,
+        task_complete=True,
+    )
+    traj_stop = vla_action_to_local_trajectory(pose, 0.0, stop_act, dt=0.04)
+    assert float(np.max(np.abs(traj_stop.v))) == 0.0
     print("  [PASS] VLA coordinate transforms, JSON sanitizer & semantic parser verified.")
 
 
@@ -291,9 +328,12 @@ def test_m4_3_collector_and_trainer_dry_run() -> None:
     assert np.allclose(wps[:, 0], [0.55, 1.10, 1.65, 2.20], atol=1e-6)
     assert np.allclose(wps[:, 1], 0.0, atol=1e-6)
 
-    sa_fwd, _, _ = label_semantic_action(wps, v_act=0.8, rem_dist_m=3.5)
+    sa_fwd, spd_fwd, _ = label_semantic_action(wps, v_act=0.8, rem_dist_m=3.5)
+    sa_start, spd_start, _ = label_semantic_action(wps, v_act=0.0, rem_dist_m=5.0)
     sa_stop, spd_stop, _ = label_semantic_action(wps, v_act=0.05, rem_dist_m=0.2)
-    assert sa_fwd == "MOVE_FORWARD" and sa_stop == "STOP" and spd_stop == 0.0
+    assert sa_fwd == "MOVE_FORWARD" and spd_fwd >= 0.45
+    assert sa_start == "MOVE_FORWARD" and spd_start >= 0.45, f"Start mislabeled: {sa_start} {spd_start}"
+    assert sa_stop == "STOP" and spd_stop == 0.0
 
     # Mini 2-episode expert generation & trainer validator check (cleaned up immediately)
     tmp_dir = Path("data") / "_test_vla_mini"

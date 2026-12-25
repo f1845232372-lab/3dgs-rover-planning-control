@@ -474,7 +474,10 @@ def vla_action_to_local_trajectory(
             kappa=np.zeros(n_hold, dtype=np.float64),
         )
 
-    v_cap = float(np.clip(action.target_speed, 0.25, 1.15))
+    # Break low-speed YIELD death spirals on non-stop intermediate waypoint arcs (>= 0.60 m)
+    # while preserving cautious pacing for short parse-failure holds (< 0.60 m).
+    min_cruise = 0.52 if total_len >= 0.60 else 0.25
+    v_cap = float(np.clip(action.target_speed, min_cruise, 1.15))
     # Maintain smooth cruise velocity at the end of intermediate local VLA ribbons
     v_end = 0.0 if (action.task_complete or action.semantic_action == "STOP") else (0.60 * v_cap)
     traj = smooth_and_parameterize(

@@ -64,7 +64,8 @@ class GSplatRenderer:
         cam_cfg: Optional[CameraConfig] = None,
         device: Optional[str] = None,
         backend: str = "auto",
-        min_opacity: float = 0.05,
+        min_opacity: float = 0.20,
+        gsplat_min_gaussians: int = 15000,
         max_torch_gaussians: int = 35000,
         torch_voxel_size: float = 0.06,
     ) -> None:
@@ -88,7 +89,10 @@ class GSplatRenderer:
         elif backend == "torch":
             self.backend = "torch"
         else:
-            self.backend = "gsplat" if gsplat_ok else "torch"
+            # Prefer exact median-depth TorchGaussianRenderer for compact scenes so M2 depth
+            # perception never hallucinates obstacles from gsplat's expected-depth (RGB+ED).
+            # Automatically switch to native gsplat CUDA rasterization for large real .ply scenes.
+            self.backend = "gsplat" if (gsplat_ok and len(scene.means) > gsplat_min_gaussians) else "torch"
 
         # Pinhole intrinsics (identical to TorchGaussianRenderer)
         w, h = self.cfg.width, self.cfg.height
@@ -343,7 +347,7 @@ class GSplatRenderer:
                 z_near=self.cfg.z_near,
                 z_far=self.cfg.z_far,
                 bg_color=self.cfg.bg_color,
-                chunk_size=192,
+                chunk_size=96,
             )
             hi_ren = object.__new__(TorchGaussianRenderer)
             hi_ren.cfg = hi_cfg
